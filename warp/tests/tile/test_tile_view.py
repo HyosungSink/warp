@@ -362,6 +362,105 @@ def test_tile_assign_broadcast_mixed_dtype(test, device):
             np.testing.assert_array_equal(src.grad.numpy(), np.array([[1.5, 3.0, 5.0]], dtype=src_dtype))
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def tile_assign_overwrite_after_read_kernel(work: wp.array[int], out: wp.array2d[float]):
+    block, lane = wp.tid()
+    c = wp.tile_full(shape=(32, 32), value=2.0, storage="shared")
+    total = float(0.0)
+
+    for it in range(8):
+        x = float(0.0)
+        for k in range(work[lane]):
+            x = wp.sin(x + float(k))
+        total += wp.where(x > 1.0e30, 1.0, 0.0)
+
+        total += c[0, (lane + 17) % 32]
+
+        src = wp.tile_full(shape=(32, 32), value=float(it + 1))
+        wp.tile_assign(c, src)
+
+    out[block, lane] = total
+
+
+def test_tile_assign_overwrite_after_read(test, device):
+    """Finish every read of a shared destination tile before ``tile_assign()`` overwrites it."""
+    num_blocks = 64 if wp.get_device(device).is_cuda else 4
+    work_np = np.zeros(64, dtype=np.int32)
+    if wp.get_device(device).is_cuda:
+        work_np[32:] = 2000
+
+    work = wp.array(work_np, device=device)
+    out = wp.zeros((num_blocks, 64), dtype=float, device=device)
+
+    wp.launch(
+        tile_assign_overwrite_after_read_kernel,
+        dim=(num_blocks, 64),
+        inputs=[work],
+        outputs=[out],
+        block_dim=64,
+        device=device,
+    )
+
+    expected = np.full((num_blocks, 64), 30.0, dtype=np.float32)
+    np.testing.assert_array_equal(out.numpy(), expected)
+
+
+@wp.kernel(module="unique")
+def tile_assign_backward_clear_sync_kernel(
+    x: wp.array2d[float],
+    y: wp.array[float],
+    work: wp.array[int],
+    out: wp.array2d[float],
+):
+    block, lane = wp.tid()
+    c = wp.tile_zeros(shape=(32, 32), dtype=float, storage="shared")
+    src = wp.tile_load(x, shape=(32, 32), storage="register")
+    wp.tile_assign(c, src)
+    c[0, (lane + 17) % 32] += y[lane]
+
+    z = y[lane]
+    for k in range(work[lane]):
+        z = wp.sin(z + float(k))
+    out[block, lane] = c[0, (lane + 17) % 32] + wp.where(z > 1.0e30, 1.0, 0.0) * z
+
+
+def test_tile_assign_backward_clear_sync(test, device):
+    """Ensure ``adj_tile_assign()`` finishes gradient reads before zeroing destination gradients."""
+    cooperative = wp.get_device(device).is_cuda or wp.config.enable_cpu_blocks
+    num_blocks = 64 if wp.get_device(device).is_cuda else 4
+    work_np = np.zeros(64, dtype=np.int32)
+    if wp.get_device(device).is_cuda:
+        work_np[32:] = 2000
+
+    x = wp.ones((32, 32), dtype=float, requires_grad=True, device=device)
+    y = wp.ones(64, dtype=float, requires_grad=True, device=device)
+    work = wp.array(work_np, device=device)
+    out = wp.zeros((num_blocks, 64), dtype=float, requires_grad=True, device=device)
+
+    with wp.Tape() as tape:
+        wp.launch(
+            tile_assign_backward_clear_sync_kernel,
+            dim=(num_blocks, 64),
+            inputs=[x, y, work],
+            outputs=[out],
+            block_dim=64,
+            device=device,
+        )
+
+    out.grad = wp.ones_like(out)
+    tape.backward()
+
+    lanes_per_col = 2.0 if cooperative else 1.0
+    expected_out = np.full((num_blocks, 64), 1.0 + lanes_per_col, dtype=np.float32)
+    expected_y_grad = np.full(64, lanes_per_col * num_blocks, dtype=np.float32)
+    expected_x_grad = np.zeros((32, 32), dtype=np.float32)
+    expected_x_grad[0, :] = 2.0 * num_blocks
+
+    np.testing.assert_array_equal(out.numpy(), expected_out)
+    np.testing.assert_array_equal(y.grad.numpy(), expected_y_grad)
+    np.testing.assert_array_equal(x.grad.numpy(), expected_x_grad)
+
+
 @wp.kernel
 def tile_view_non_dense_store_kernel(src: wp.array2d[float], dst: wp.array2d[float]):
     """Store a non-dense view to global memory.
@@ -1207,6 +1306,20 @@ add_function_test(
 )
 add_function_test(
     TestTileView,
+    "test_tile_assign_overwrite_after_read_cpu_blocks",
+    test_tile_assign_overwrite_after_read,
+    devices=get_cpu_test_devices(),
+    enable_cpu_blocks=True,
+)
+add_function_test(
+    TestTileView,
+    "test_tile_assign_backward_clear_sync_cpu_blocks",
+    test_tile_assign_backward_clear_sync,
+    devices=get_cpu_test_devices(),
+    enable_cpu_blocks=True,
+)
+add_function_test(
+    TestTileView,
     "test_tile_view_row_copy_forward_and_backward",
     test_tile_view_row_copy_forward_and_backward,
     devices=devices,
@@ -1237,6 +1350,18 @@ add_function_test(
     TestTileView,
     "test_tile_assign_broadcast_mixed_dtype",
     test_tile_assign_broadcast_mixed_dtype,
+    devices=devices,
+)
+add_function_test(
+    TestTileView,
+    "test_tile_assign_overwrite_after_read",
+    test_tile_assign_overwrite_after_read,
+    devices=devices,
+)
+add_function_test(
+    TestTileView,
+    "test_tile_assign_backward_clear_sync",
+    test_tile_assign_backward_clear_sync,
     devices=devices,
 )
 add_function_test(

@@ -6064,15 +6064,17 @@ inline CUDA_CALLABLE void tile_assign(TileA& dest, TileB& src, const tile_coord_
     // pre-assignment source values.
     auto staged = src.copy_to_register();
 
-    // ensure all reads complete before any writes to (potentially aliasing) dest
-    WP_TILE_SYNC();
-
+    // tile_assign(dest, staged, offset) synchronizes before writing dest so
+    // both the staged reads above and any earlier reads of dest complete first.
     tile_assign(dest, staged, offset);
 }
 
 template <typename TileA, typename T, typename Layout, int N>
 inline CUDA_CALLABLE void tile_assign(TileA& dest, tile_register_t<T, Layout>& src, const tile_coord_t<N>& offset)
 {
+    // Ensure all threads finish earlier reads of dest before overwriting it.
+    WP_TILE_SYNC();
+
     WP_PRAGMA_UNROLL
     for (int reg = 0; reg < Layout::NumRegs; ++reg) {
         int linear = Layout::linear_from_register(reg);
@@ -6185,10 +6187,22 @@ inline CUDA_CALLABLE void adj_tile_assign(
         }
 
         auto c = Layout::coord_from_linear(linear);
-        auto dst_c = c + offset;
-        adj_src.data[reg] += dest.grad(dst_c);
-        // Overwritten destinations do not contribute to the pre-assignment dest value.
-        dest.grad(dst_c) = typename TileA::Type {};
+        adj_src.data[reg] += dest.grad(c + offset);
+    }
+
+    // Ensure all reads of dest.grad complete before zeroing overwritten entries.
+    WP_TILE_SYNC();
+
+    // Overwritten destinations do not contribute to the pre-assignment dest value.
+    WP_PRAGMA_UNROLL
+    for (int reg = 0; reg < Layout::NumRegs; ++reg) {
+        int linear = Layout::linear_from_register(reg);
+        if (!Layout::valid(linear)) {
+            break;
+        }
+
+        auto c = Layout::coord_from_linear(linear);
+        dest.grad(c + offset) = typename TileA::Type {};
     }
 
     WP_TILE_SYNC();
