@@ -16,6 +16,13 @@ import unittest
 import numpy as np
 
 import warp as wp
+from warp.tests.tile.test_tile_load_assign import (
+    OVERWRITE_BLOCK_DIM,
+    OVERWRITE_ITERS,
+    OVERWRITE_TILE,
+    make_overwrite_inputs,
+    overwrite_delay,
+)
 from warp.tests.unittest_utils import *
 
 # Disable mathdx solver ops (Cholesky and triangular solves) for all kernels
@@ -594,6 +601,126 @@ def test_cholesky_solve_matrix_block_dim_1(test, device):
 
 
 # -----------------------------------------------------------------------------
+# Overwrite-after-read synchronization for in-place solves
+#
+# These kernels live in their own module so that the block_dim == 64 launch
+# specializes only them instead of recompiling every block_dim == 32 kernel.
+# -----------------------------------------------------------------------------
+
+OVERWRITE_VEC_TILE = 64
+
+_overwrite_mod = wp.get_module("test_tile_solve_no_mathdx_overwrite")
+_overwrite_mod.options["enable_mathdx_solver"] = False
+_overwrite_mod.options["enable_backward"] = False
+
+
+def _make_solve_inplace_after_read_kernel(op_kind: str):
+    def kernel(
+        A: wp.array2d[float],
+        Y: wp.array2d[float],
+        work: wp.array2d[float],
+        out: wp.array3d[float],
+    ):
+        i = wp.tid()
+        a = wp.tile_load(A, shape=(OVERWRITE_TILE, OVERWRITE_TILE), storage="shared")
+        y = wp.tile_load(Y, shape=(OVERWRITE_TILE, OVERWRITE_TILE), storage="shared")
+        w = wp.tile_load(work, shape=(OVERWRITE_TILE, OVERWRITE_TILE))
+        acc = wp.tile_zeros(shape=(OVERWRITE_TILE, OVERWRITE_TILE), dtype=float)
+        for _ in range(OVERWRITE_ITERS):
+            acc += wp.tile_map(overwrite_delay, w)
+            acc += y
+            if wp.static(op_kind == "lower"):
+                wp.tile_lower_solve_inplace(a, y)
+            elif wp.static(op_kind == "upper"):
+                wp.tile_upper_solve_inplace(a, y)
+            elif wp.static(op_kind == "cholesky_lower"):
+                wp.tile_cholesky_solve_inplace(a, y)
+            else:
+                wp.tile_cholesky_solve_inplace(a, y, fill_mode="upper")
+        wp.tile_store(out[i], acc)
+
+    kernel.__name__ = f"tile_{op_kind}_solve_inplace_after_read_kernel"
+    return wp.kernel(kernel, module="test_tile_solve_no_mathdx_overwrite")
+
+
+tile_lower_solve_inplace_after_read_kernel = _make_solve_inplace_after_read_kernel("lower")
+tile_upper_solve_inplace_after_read_kernel = _make_solve_inplace_after_read_kernel("upper")
+tile_cholesky_solve_inplace_after_read_kernel = _make_solve_inplace_after_read_kernel("cholesky_lower")
+tile_cholesky_solve_upper_inplace_after_read_kernel = _make_solve_inplace_after_read_kernel("cholesky_upper")
+
+
+@wp.kernel(module="test_tile_solve_no_mathdx_overwrite")
+def tile_lower_solve_inplace_vec_after_read_kernel(
+    L: wp.array2d[float],
+    Y: wp.array1d[float],
+    work: wp.array1d[float],
+    out: wp.array2d[float],
+):
+    i = wp.tid()
+    l = wp.tile_load(L, shape=(OVERWRITE_VEC_TILE, OVERWRITE_VEC_TILE), storage="shared")
+    y = wp.tile_load(Y, shape=(OVERWRITE_VEC_TILE,), storage="shared")
+    w = wp.tile_load(work, shape=(OVERWRITE_VEC_TILE,))
+    acc = wp.tile_zeros(shape=(OVERWRITE_VEC_TILE,), dtype=float)
+    for _ in range(OVERWRITE_ITERS):
+        acc += wp.tile_map(overwrite_delay, w)
+        acc += y
+        wp.tile_lower_solve_inplace(l, y)
+    wp.tile_store(out[i], acc)
+
+
+def test_solve_inplace_after_read(test, device):
+    """Finish reading a shared RHS tile before in-place scalar solves overwrite it."""
+    num_blocks = 256 if wp.get_device(device).is_cuda else 4
+    Y, work = make_overwrite_inputs()
+    L = 2.0 * np.eye(OVERWRITE_TILE, dtype=np.float32)
+
+    # L = 2*I makes every halving (and quartering for Cholesky solve) exact in float32.
+    expected_tri = np.broadcast_to(Y * (1.0 + 0.5 + 0.25 + 0.125), (num_blocks, OVERWRITE_TILE, OVERWRITE_TILE))
+    expected_chol = np.broadcast_to(Y * (1.0 + 0.25 + 0.0625 + 0.015625), (num_blocks, OVERWRITE_TILE, OVERWRITE_TILE))
+
+    L_wp = wp.array(L, device=device)
+    Y_wp = wp.array(Y, device=device)
+    work_wp = wp.array(work, device=device)
+
+    for label, kernel, expected in (
+        ("lower", tile_lower_solve_inplace_after_read_kernel, expected_tri),
+        ("upper", tile_upper_solve_inplace_after_read_kernel, expected_tri),
+        ("cholesky_lower", tile_cholesky_solve_inplace_after_read_kernel, expected_chol),
+        ("cholesky_upper", tile_cholesky_solve_upper_inplace_after_read_kernel, expected_chol),
+    ):
+        with test.subTest(op=label):
+            out = wp.zeros((num_blocks, OVERWRITE_TILE, OVERWRITE_TILE), dtype=float, device=device)
+            wp.launch_tiled(
+                kernel,
+                dim=num_blocks,
+                inputs=[L_wp, Y_wp, work_wp],
+                outputs=[out],
+                block_dim=OVERWRITE_BLOCK_DIM,
+                device=device,
+            )
+            np.testing.assert_array_equal(out.numpy(), expected)
+
+    with test.subTest(op="lower_vec"):
+        rng = np.random.default_rng(0)
+        Y_vec = rng.integers(0, 8, size=(OVERWRITE_VEC_TILE,)).astype(np.float32)
+        L_vec = 2.0 * np.eye(OVERWRITE_VEC_TILE, dtype=np.float32)
+        work_vec = np.zeros((OVERWRITE_VEC_TILE,), dtype=np.float32)
+        work_vec[OVERWRITE_VEC_TILE // 2 :] = 16000.0
+        expected_vec = np.broadcast_to(Y_vec * (1.0 + 0.5 + 0.25 + 0.125), (num_blocks, OVERWRITE_VEC_TILE))
+
+        out_vec = wp.zeros((num_blocks, OVERWRITE_VEC_TILE), dtype=float, device=device)
+        wp.launch_tiled(
+            tile_lower_solve_inplace_vec_after_read_kernel,
+            dim=num_blocks,
+            inputs=[wp.array(L_vec, device=device), wp.array(Y_vec, device=device), wp.array(work_vec, device=device)],
+            outputs=[out_vec],
+            block_dim=OVERWRITE_BLOCK_DIM,
+            device=device,
+        )
+        np.testing.assert_array_equal(out_vec.numpy(), expected_vec)
+
+
+# -----------------------------------------------------------------------------
 # Suite registration
 # -----------------------------------------------------------------------------
 
@@ -622,6 +749,7 @@ solve_tests = [
     ("test_cholesky_solve_matrix", test_cholesky_solve_matrix),
     ("test_cholesky_solve_inplace_vector", test_cholesky_solve_inplace_vector),
     ("test_cholesky_solve_inplace_matrix", test_cholesky_solve_inplace_matrix),
+    ("test_solve_inplace_after_read", test_solve_inplace_after_read),
     ("test_lower_solve_block_dim_1", test_lower_solve_block_dim_1),
     ("test_cholesky_solve_matrix_block_dim_1", test_cholesky_solve_matrix_block_dim_1),
 ]

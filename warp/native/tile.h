@@ -5889,6 +5889,9 @@ inline CUDA_CALLABLE void tile_element_assign(TileA& dest, const Scalar& src, In
     constexpr int NumIndices = sizeof...(Indices);
     auto coord = tile_coord_prefix<Rank>(indices...);
 
+    // Wait for all threads to finish reading dest before overwriting any element.
+    WP_TILE_SYNC();
+
     if constexpr (NumIndices == Rank) {
         dest.data(coord) = src;
     } else if constexpr (is_vector<typename TileA::Type>::value && NumIndices == Rank + 1) {
@@ -5917,19 +5920,28 @@ inline CUDA_CALLABLE void tile_element_adj_assign(TileA& dest, Scalar& adj_src, 
 
     if constexpr (NumIndices == Rank) {
         adj_src += dest.grad(coord);
-        dest.grad(coord) = typename TileA::Type {};
     } else if constexpr (is_vector<typename TileA::Type>::value && NumIndices == Rank + 1) {
         adj_src += dest.grad(coord)[tile_index_arg<Rank>(indices...)];
-        dest.grad(coord)[tile_index_arg<Rank>(indices...)] = Scalar {};
     } else if constexpr (is_matrix<typename TileA::Type>::value && NumIndices == Rank + 1) {
         adj_src += dest.grad(coord).get_row(tile_index_arg<Rank>(indices...));
-        dest.grad(coord).set_row(tile_index_arg<Rank>(indices...), Scalar {});
     } else if constexpr (is_matrix<typename TileA::Type>::value && NumIndices == Rank + 2) {
         adj_src += extract(dest.grad(coord), tile_index_arg<Rank>(indices...), tile_index_arg<Rank + 1>(indices...));
-        dest.grad(coord).element_ref(tile_index_arg<Rank>(indices...), tile_index_arg<Rank + 1>(indices...))
-            = Scalar {};
     } else {
         static_assert(always_false<TileA>::value, "adj_assign index count is incompatible with tile dtype and rank");
+    }
+
+    // Wait for all threads to finish reading dest.grad before clearing overwritten entries.
+    WP_TILE_SYNC();
+
+    if constexpr (NumIndices == Rank) {
+        dest.grad(coord) = typename TileA::Type {};
+    } else if constexpr (is_vector<typename TileA::Type>::value && NumIndices == Rank + 1) {
+        dest.grad(coord)[tile_index_arg<Rank>(indices...)] = Scalar {};
+    } else if constexpr (is_matrix<typename TileA::Type>::value && NumIndices == Rank + 1) {
+        dest.grad(coord).set_row(tile_index_arg<Rank>(indices...), Scalar {});
+    } else if constexpr (is_matrix<typename TileA::Type>::value && NumIndices == Rank + 2) {
+        dest.grad(coord).element_ref(tile_index_arg<Rank>(indices...), tile_index_arg<Rank + 1>(indices...))
+            = Scalar {};
     }
 
     WP_TILE_SYNC();
