@@ -6061,11 +6061,9 @@ inline CUDA_CALLABLE void tile_assign(TileA& dest, TileB& src, const tile_coord_
     // Snapshot the source into registers before any thread writes the
     // destination: dest may be a view overlapping src (e.g. t[1:] = t[:-1]),
     // and NumPy assignment semantics require every read to observe the
-    // pre-assignment source values.
+    // pre-assignment source values. The register-source overload below
+    // synchronizes before writing dest so all reads complete first.
     auto staged = src.copy_to_register();
-
-    // ensure all reads complete before any writes to (potentially aliasing) dest
-    WP_TILE_SYNC();
 
     tile_assign(dest, staged, offset);
 }
@@ -6073,6 +6071,10 @@ inline CUDA_CALLABLE void tile_assign(TileA& dest, TileB& src, const tile_coord_
 template <typename TileA, typename T, typename Layout, int N>
 inline CUDA_CALLABLE void tile_assign(TileA& dest, tile_register_t<T, Layout>& src, const tile_coord_t<N>& offset)
 {
+    // Threads may still be reading dest (or an aliasing source tile); wait for
+    // those reads to complete before overwriting dest.
+    WP_TILE_SYNC();
+
     WP_PRAGMA_UNROLL
     for (int reg = 0; reg < Layout::NumRegs; ++reg) {
         int linear = Layout::linear_from_register(reg);
@@ -6176,6 +6178,10 @@ inline CUDA_CALLABLE void adj_tile_assign(
     if (dest.grad.ptr == nullptr) {
         return;
     }
+
+    // Wait for any preceding reads of dest.grad (such as adj_add_inplace()) to
+    // finish before clearing overwritten destination gradients.
+    WP_TILE_SYNC();
 
     WP_PRAGMA_UNROLL
     for (int reg = 0; reg < Layout::NumRegs; ++reg) {
