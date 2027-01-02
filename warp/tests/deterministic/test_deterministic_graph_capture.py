@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import ctypes
 import gc
+import sys
 import unittest
+import weakref
 
 import numpy as np
 
@@ -438,6 +441,84 @@ def test_capture_while_deterministic_counter(test, device):
     np.testing.assert_array_equal(first, second)
 
 
+def test_graph_capture_launch_retains_deterministic_buffers(test, device):
+    """Verify child-graph insertion retains and deduplicates deterministic buffers and rejects unregistered captures."""
+    n = 128
+    rng = np.random.default_rng(71)
+    data_np = rng.random(n, dtype=np.float32)
+    indices_np = rng.integers(0, 8, size=n, dtype=np.int32)
+
+    data = wp.array(data_np, dtype=wp.float32, device=device)
+    indices = wp.array(indices_np, dtype=wp.int32, device=device)
+    output = wp.zeros(8, dtype=wp.float32, device=device)
+
+    _load_capture_modules(device, scatter_add_kernel)
+    wp.launch(scatter_add_kernel, dim=n, inputs=[data, indices], outputs=[output], device=device)
+    output.zero_()
+
+    with wp.ScopedCapture(device, force_module_load=False) as inner:
+        wp.launch(scatter_add_kernel, dim=n, inputs=[data, indices], outputs=[output], device=device)
+
+    inner_ref_count = len(inner.graph._deterministic_buffer_refs)
+    test.assertGreater(inner_ref_count, 0)
+    buf_weakrefs = []
+    for ref in inner.graph._deterministic_buffer_refs:
+        if isinstance(ref, wp.array):
+            buf_weakrefs.append(weakref.ref(ref))
+        elif isinstance(ref, tuple):
+            buf_weakrefs.extend(weakref.ref(item) for item in ref if isinstance(item, wp.array))
+    test.assertGreater(len(buf_weakrefs), 0)
+
+    # Insert inner twice into outer and confirm refs are propagated without duplication.
+    with wp.ScopedCapture(device, force_module_load=False) as outer:
+        wp.capture_launch(inner.graph)
+        wp.capture_launch(inner.graph)
+
+    test.assertEqual(len(outer.graph._deterministic_buffer_refs), inner_ref_count)
+
+    # Unregistered external captures have no Warp Graph owner for deterministic scratch buffers.
+    try:
+        driver = ctypes.WinDLL("nvcuda.dll") if sys.platform == "win32" else ctypes.CDLL("libcuda.so.1")
+    except OSError:
+        driver = None
+    if driver is not None:
+        driver.cuStreamBeginCapture_v2.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        driver.cuStreamEndCapture.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        ext_stream = wp.Stream(device)
+        test.assertEqual(
+            driver.cuStreamBeginCapture_v2(ctypes.c_void_p(ext_stream.cuda_stream), int(wp.CaptureMode.THREAD_LOCAL)),
+            0,
+        )
+        ext_graph = ctypes.c_void_p()
+        try:
+            with test.assertRaisesRegex(RuntimeError, "unregistered external CUDA capture"):
+                wp.capture_launch(inner.graph, stream=ext_stream)
+        finally:
+            test.assertEqual(
+                driver.cuStreamEndCapture(ctypes.c_void_p(ext_stream.cuda_stream), ctypes.byref(ext_graph)), 0
+            )
+            if ext_graph.value:
+                wp._src.context.runtime.core.wp_cuda_graph_destroy(device.context, ext_graph)
+
+    # Release the inner graph and verify outer retains all scratch buffers across replay.
+    del inner
+    gc.collect()
+    test.assertTrue(all(ref() is not None for ref in buf_weakrefs))
+
+    output.zero_()
+    wp.capture_launch(outer.graph)
+    first = output.numpy().copy()
+
+    output.zero_()
+    wp.capture_launch(outer.graph)
+    second = output.numpy().copy()
+
+    np.testing.assert_array_equal(first, second)
+    expected_once = np.zeros(8, dtype=np.float32)
+    np.add.at(expected_once, indices_np, data_np)
+    np.testing.assert_allclose(first, 2.0 * expected_once, rtol=1e-5, atol=1e-5)
+
+
 class TestDeterministicGraph(DeterministicTestBase):
     """Test deterministic launches in CUDA graph capture paths."""
 
@@ -461,6 +542,7 @@ for _name in (
     "test_apic_capture_rejects_deterministic_cuda_kernel",
     "test_capture_while_deterministic_scatter",
     "test_capture_while_deterministic_counter",
+    "test_graph_capture_launch_retains_deterministic_buffers",
 ):
     _add(_name)
 

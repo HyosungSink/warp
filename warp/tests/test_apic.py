@@ -3531,6 +3531,48 @@ def test_apic_cuda_memory_ops_under_other_device_recorded(test, device):
     np.testing.assert_array_equal(replayed["copied"], np.array([3.0, 3.0, 3.0, 3.0], dtype=np.float32))
 
 
+def _capture_launch_on_joined_other_device_stream(device, other_device):
+    """Attempt ``capture_launch()`` on a secondary-context stream joined to an APIC capture."""
+    own = wp.zeros(4, dtype=float, device=device)
+    other = wp.zeros(4, dtype=float, device=other_device)
+
+    with wp.ScopedCapture(device=other_device, force_module_load=False) as other_inner:
+        other.fill_(9.0)
+
+    main_stream = wp.get_stream(device)
+    other_stream = wp.Stream(other_device)
+    error_message = None
+    with wp.ScopedCapture(stream=main_stream, apic=True, force_module_load=False) as capture:
+        fork_event = main_stream.record_event()
+        other_stream.wait_event(fork_event)
+        try:
+            wp.capture_launch(other_inner.graph, stream=other_stream)
+        except RuntimeError as exc:
+            error_message = str(exc)
+        join_event = other_stream.record_event()
+        main_stream.wait_event(join_event)
+        own.fill_(2.0)
+
+    replayed = _replay_saved_capture(capture.graph, device, {"own": own})
+    op_count = capture.graph._apic_capture.operation_count
+    del other_inner, capture, other_stream, other, own
+    return error_message, op_count, replayed["own"]
+
+
+def test_apic_cuda_capture_launch_rejects_secondary_context_stream(test, device):
+    """Reject ``capture_launch()`` on a secondary-context stream joined to an APIC capture.
+
+    A second context on the same GPU stands in for another device."""
+    error_message, op_count, replayed_own = _run_on_secondary_cuda_device(
+        device, _capture_launch_on_joined_other_device_stream
+    )
+
+    test.assertIsNotNone(error_message)
+    test.assertIn("Cannot launch a CUDA graph during a CUDA APIC capture", error_message)
+    test.assertEqual(op_count, 1)
+    np.testing.assert_array_equal(replayed_own, np.full(4, 2.0, dtype=np.float32))
+
+
 def test_save_load_generic_kernel_overloads(test, device):
     """Overloads of one generic kernel in the same module must each replay their own code."""
     a = wp.ones(4, dtype=wp.float32, device=device)
@@ -8229,6 +8271,12 @@ add_function_test(
     TestApic,
     "test_apic_cuda_memory_ops_under_other_device_recorded",
     test_apic_cuda_memory_ops_under_other_device_recorded,
+    devices=[d for d in devices if d.is_cuda],
+)
+add_function_test(
+    TestApic,
+    "test_apic_cuda_capture_launch_rejects_secondary_context_stream",
+    test_apic_cuda_capture_launch_rejects_secondary_context_stream,
     devices=[d for d in devices if d.is_cuda],
 )
 add_function_test(TestApic, "test_save_load_memset", test_save_load_memset, devices=devices)
