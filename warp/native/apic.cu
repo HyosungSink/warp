@@ -561,7 +561,7 @@ static bool apic_replay_ops_into_cuda_capture(
 
         case APIC_OP_MEMTILE: {
             const APICMemtileRecord* rec = reinterpret_cast<const APICMemtileRecord*>(ptr);
-            const void* value = ptr + sizeof(APICMemtileRecord);
+            const uint8_t* value = ptr + sizeof(APICMemtileRecord);
             uint64_t total_bytes;
             if (!apic_mul_check(rec->count, rec->srcsize, &total_bytes)) {
                 wp::set_error_string("Warp APIC error: memtile span overflow at operation %u", i);
@@ -574,9 +574,49 @@ static bool apic_replay_ops_into_cuda_capture(
                 success = false;
                 break;
             }
+            std::vector<uint8_t> patched_value;
+            const void* src_value = value;
+            if (rec->num_relocs > 0) {
+                patched_value.assign(value, value + rec->srcsize);
+                const APICLaunchPtrLocation* relocs
+                    = reinterpret_cast<const APICLaunchPtrLocation*>(value + rec->srcsize);
+                for (uint32_t r = 0; r < rec->num_relocs; r++) {
+                    const APICLaunchPtrLocation* reloc = &relocs[r];
+                    uint64_t patched = 0;
+                    switch (reloc->kind) {
+                    case APIC_RELOC_DATA_PTR: {
+                        void* resolved = apic_resolve_region_ptr(graph, reloc->region_id, reloc->region_offset, 0);
+                        if (!resolved) {
+                            wp::set_error_string(
+                                "Warp APIC error: unresolved memtile DATA_PTR relocation (region_id=%d offset=%llu)",
+                                reloc->region_id, (unsigned long long)reloc->region_offset
+                            );
+                            success = false;
+                            break;
+                        }
+                        patched = reinterpret_cast<uint64_t>(resolved);
+                        break;
+                    }
+                    case APIC_RELOC_HANDLE: {
+                        auto it = graph->handle_ptr_remap.find(reloc->region_offset);
+                        patched = (it != graph->handle_ptr_remap.end()) ? it->second : reloc->region_offset;
+                        break;
+                    }
+                    case APIC_RELOC_NULL:
+                        patched = 0;
+                        break;
+                    }
+                    if (!success)
+                        break;
+                    memcpy(patched_value.data() + reloc->value_byte_offset, &patched, sizeof(uint64_t));
+                }
+                if (!success)
+                    break;
+                src_value = patched_value.data();
+            }
             // g_apic_state is null during rebuild, so this executes (not record)
             // on the capture stream set as current above.
-            wp_memtile_device(graph->cuda_context, dst, value, rec->srcsize, rec->count);
+            wp_memtile_device(graph->cuda_context, dst, src_value, rec->srcsize, rec->count);
             break;
         }
 

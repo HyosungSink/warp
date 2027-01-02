@@ -5580,13 +5580,35 @@ class array(Array[DType, NDim]):
             _check_fill_capturable(self.device, cvalue_size)
         else:
             _check_fill_capturable(self.device, cvalue_size, self.strides, self.dtype, value)
-        # build the descriptor before tracking, so a rejected stride leaves the capture untouched
+        # build the descriptor and any fill-value relocations before tracking the target array,
+        # so a rejected stride or unsupported struct field leaves the capture untouched
         carr = None if self.is_contiguous else self.__ctype__()
+        memtile_apic = None
+        memtile_relocs = None
+        if (
+            self.is_contiguous
+            and isinstance(self.dtype, warp._src.codegen.Struct)
+            and isinstance(value, self.dtype.cls)
+        ):
+            memtile_apic = warp._src.context._get_apic_capture_for_device(self.device)
+            if memtile_apic is not None:
+                memtile_relocs = memtile_apic.build_memtile_relocs(self.dtype, value, cvalue)
         self._apic_ensure_tracked()
 
         # prefer using memtile for contiguous arrays, because it should be faster than generic fill
         if self.is_contiguous:
-            self.device.memtile(self.ptr, cvalue_ptr, cvalue_size, self.size)
+            if memtile_relocs is not None:
+                from warp._src.apic.types import APICLaunchPtrLocation  # noqa: PLC0415
+
+                reloc_array = (APICLaunchPtrLocation * len(memtile_relocs))(*memtile_relocs)
+                core = warp._src.context.runtime.core
+                core.wp_apic_set_pending_memtile_relocs(memtile_apic.apic_state, reloc_array, len(memtile_relocs))
+                try:
+                    self.device.memtile(self.ptr, cvalue_ptr, cvalue_size, self.size)
+                finally:
+                    core.wp_apic_set_pending_memtile_relocs(memtile_apic.apic_state, None, 0)
+            else:
+                self.device.memtile(self.ptr, cvalue_ptr, cvalue_size, self.size)
         else:
             # During an APIC capture on this device, the native fill records an array-fill
             # operation: record-only on CPU, record-and-execute on CUDA.

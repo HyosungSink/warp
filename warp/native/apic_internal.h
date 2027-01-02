@@ -337,6 +337,13 @@ struct APICMemoryPtrLocation {
     uint64_t count;
 };
 
+struct APICMemoryDataRelocation {
+    uint32_t region_id;
+    uint64_t offset;
+    uint32_t target_region_id;
+    uint64_t target_offset;
+};
+
 // CPU kernel function pointers, resolved during capture / load and consumed
 // by CPU replay. Stored both in APICState (for live capture) and
 // APICGraph (for loaded .wrp graphs), keyed by (module_hash, kernel_key).
@@ -411,6 +418,12 @@ struct APICState {
 
     // Handle pointer locations
     std::vector<APICMemoryPtrLocation> ptr_locations;
+
+    // Embedded data-pointer relocations inside snapshotted memory regions
+    std::vector<APICMemoryDataRelocation> data_relocations;
+
+    // Value-blob relocations staged for the next APIC_OP_MEMTILE record
+    std::vector<APICLaunchPtrLocation> pending_memtile_relocs;
 
     // Mesh records (registered from Python during capture_save)
     std::vector<APICMeshRecord> mesh_records;
@@ -787,6 +800,7 @@ struct APICGraph {
 
     std::unordered_map<uint64_t, uint64_t> handle_ptr_remap;
     std::vector<APICMemoryPtrLocation> ptr_locations;
+    std::vector<APICMemoryDataRelocation> data_relocations;
     std::vector<APICMeshRecord> mesh_records;
     std::vector<uint64_t> created_mesh_ids;
 

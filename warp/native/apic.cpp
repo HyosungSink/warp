@@ -381,6 +381,38 @@ void wp_apic_register_ptr_location(
     state->ptr_locations.push_back(loc);
 }
 
+void wp_apic_register_data_relocation(
+    APICState* state, uint32_t region_id, uint64_t offset, uint32_t target_region_id, uint64_t target_offset
+)
+{
+    if (!state)
+        return;
+    APICMemoryDataRelocation reloc;
+    reloc.region_id = region_id;
+    reloc.offset = offset;
+    reloc.target_region_id = target_region_id;
+    reloc.target_offset = target_offset;
+    state->data_relocations.push_back(reloc);
+}
+
+void wp_apic_clear_data_relocations(APICState* state)
+{
+    if (!state)
+        return;
+    state->data_relocations.clear();
+}
+
+void wp_apic_set_pending_memtile_relocs(APICState* state, const APICLaunchPtrLocation* relocs, uint32_t num_relocs)
+{
+    if (!state)
+        return;
+    if (!relocs || num_relocs == 0) {
+        state->pending_memtile_relocs.clear();
+        return;
+    }
+    state->pending_memtile_relocs.assign(relocs, relocs + num_relocs);
+}
+
 void wp_apic_register_cpu_kernel(
     APICState* state, const char* kernel_key, const char* module_hash, void* forward_fn, void* backward_fn
 )
@@ -515,16 +547,31 @@ void apic_record_memtile(
 {
     if (!state)
         return;
+    std::vector<APICLaunchPtrLocation> relocs;
+    relocs.swap(state->pending_memtile_relocs);
+    uint64_t relocs_bytes = 0;
+    if (!apic_mul_check(relocs.size(), sizeof(APICLaunchPtrLocation), &relocs_bytes)) {
+        fprintf(stderr, "Warp APIC error: memtile reloc table size overflow\n");
+        return;
+    }
+    const uint64_t total_size = sizeof(APICMemtileRecord) + static_cast<uint64_t>(srcsize) + relocs_bytes;
+    if (total_size < sizeof(APICMemtileRecord) || total_size > UINT32_MAX) {
+        fprintf(stderr, "Warp APIC error: memtile record size overflow\n");
+        return;
+    }
     APICMemtileRecord rec = {};
     rec.header.op_type = APIC_OP_MEMTILE;
-    rec.header.total_size = static_cast<uint32_t>(sizeof(rec) + srcsize);
+    rec.header.total_size = static_cast<uint32_t>(total_size);
     rec.region_id = region_id;
     rec.srcsize = srcsize;
     rec.offset = offset;
     rec.count = count;
+    rec.num_relocs = static_cast<uint32_t>(relocs.size());
     state->append_bytes(&rec, sizeof(rec));
     if (srcsize > 0 && value_ptr)
         state->append_bytes(value_ptr, srcsize);
+    if (!relocs.empty())
+        state->append_bytes(relocs.data(), static_cast<size_t>(relocs_bytes));
     state->operation_count++;
 }
 
@@ -1866,9 +1913,10 @@ bool apic_parse_metadata(const uint8_t* data, size_t size, APICGraph* graph)
     uint32_t num_params = 0;
     uint32_t num_meshes = 0;
     uint32_t num_ptr_locations = 0;
+    uint32_t num_data_relocations = 0;
     if (!reader.read(version) || !reader.read_string(graph->producer_version) || !reader.read(target_arch)
         || !reader.read(num_modules) || !reader.read(num_kernels) || !reader.read(num_params)
-        || !reader.read(num_meshes) || !reader.read(num_ptr_locations)) {
+        || !reader.read(num_meshes) || !reader.read(num_ptr_locations) || !reader.read(num_data_relocations)) {
         wp::set_error_string("Warp APIC error: Invalid APIC metadata header");
         return false;
     }
@@ -1976,6 +2024,16 @@ bool apic_parse_metadata(const uint8_t* data, size_t size, APICGraph* graph)
             return false;
         }
         graph->ptr_locations.push_back(loc);
+    }
+
+    for (uint32_t i = 0; i < num_data_relocations; i++) {
+        APICMemoryDataRelocation reloc;
+        if (!reader.read(reloc.region_id) || !reader.read(reloc.offset) || !reader.read(reloc.target_region_id)
+            || !reader.read(reloc.target_offset)) {
+            wp::set_error_string("Warp APIC error: Invalid APIC data-relocation record %u", i);
+            return false;
+        }
+        graph->data_relocations.push_back(reloc);
     }
 
     if (reader.remaining() != 0) {
@@ -2178,6 +2236,45 @@ bool apic_fixup_ptr_locations(APICGraph* graph, const uint8_t* memory_ptr)
                 memcpy(patched.data() + offset, &remap->second, sizeof(uint64_t));
             }
         }
+    }
+
+    for (const auto& reloc : graph->data_relocations) {
+        auto dst_it = graph->regions.find(reloc.region_id);
+        if (dst_it == graph->regions.end()) {
+            wp::set_error_string("Warp APIC error: data relocation refers to missing region %u", reloc.region_id);
+            return false;
+        }
+        const APICMemory& dst_region = dst_it->second;
+        if (reloc.offset > dst_region.size || dst_region.size - reloc.offset < sizeof(uint64_t)) {
+            wp::set_error_string("Warp APIC error: data relocation is out of bounds for region %u", reloc.region_id);
+            return false;
+        }
+        if (!dst_region.has_initial_data) {
+            wp::set_error_string("Warp APIC error: data relocation refers to uninitialized region %u", reloc.region_id);
+            return false;
+        }
+        auto target_it = graph->regions.find(reloc.target_region_id);
+        if (target_it == graph->regions.end()) {
+            wp::set_error_string(
+                "Warp APIC error: data relocation refers to missing target region %u", reloc.target_region_id
+            );
+            return false;
+        }
+        const APICMemory& target_region = target_it->second;
+        const uintptr_t target_base = reinterpret_cast<uintptr_t>(target_region.ptr);
+        if (!target_region.ptr || reloc.target_offset >= target_region.size
+            || reloc.target_offset > UINTPTR_MAX - target_base) {
+            wp::set_error_string(
+                "Warp APIC error: data relocation target is out of bounds for region %u", reloc.target_region_id
+            );
+            return false;
+        }
+        const uint8_t* source = memory_ptr + dst_region.initial_data_offset;
+        auto& patched = patched_regions[reloc.region_id];
+        if (patched.empty())
+            patched.assign(source, source + dst_region.size);
+        const uint64_t resolved = static_cast<uint64_t>(target_base + reloc.target_offset);
+        memcpy(patched.data() + reloc.offset, &resolved, sizeof(uint64_t));
     }
 
     for (const auto& entry : patched_regions) {
@@ -2416,7 +2513,17 @@ bool apic_validate_operation_stream(
                 fprintf(stderr, "Warp APIC error: MEMTILE source size is zero at operation %u\n", i);
                 return false;
             }
-            if (op_start + sizeof(APICMemtileRecord) + rec->srcsize > op_end) {
+            if (rec->_pad != 0) {
+                fprintf(stderr, "Warp APIC error: memtile reserved padding is non-zero at operation %u\n", i);
+                return false;
+            }
+            uint64_t relocs_bytes = 0;
+            if (!apic_mul_check(rec->num_relocs, sizeof(APICLaunchPtrLocation), &relocs_bytes)) {
+                fprintf(stderr, "Warp APIC error: memtile reloc table size overflow at operation %u\n", i);
+                return false;
+            }
+            const uint64_t payload_bytes = static_cast<uint64_t>(rec->srcsize) + relocs_bytes;
+            if (payload_bytes < rec->srcsize || sizeof(APICMemtileRecord) + payload_bytes > op_end - op_start) {
                 fprintf(stderr, "Warp APIC error: memtile inline data overflow at operation %u\n", i);
                 return false;
             }
@@ -2424,6 +2531,27 @@ bool apic_validate_operation_stream(
             if (!apic_mul_check(rec->count, rec->srcsize, &total_bytes)) {
                 fprintf(stderr, "Warp APIC error: memtile span overflow at operation %u\n", i);
                 return false;
+            }
+            const APICLaunchPtrLocation* relocs_table
+                = reinterpret_cast<const APICLaunchPtrLocation*>(ptr + sizeof(APICMemtileRecord) + rec->srcsize);
+            for (uint32_t r = 0; r < rec->num_relocs; r++) {
+                const APICLaunchPtrLocation* reloc = &relocs_table[r];
+                if (reloc->kind != APIC_RELOC_DATA_PTR && reloc->kind != APIC_RELOC_HANDLE
+                    && reloc->kind != APIC_RELOC_NULL) {
+                    fprintf(
+                        stderr, "Warp APIC error: unknown memtile reloc kind %u at operation %u (reloc %u)\n",
+                        reloc->kind, i, r
+                    );
+                    return false;
+                }
+                if (reloc->value_byte_offset > rec->srcsize
+                    || rec->srcsize - reloc->value_byte_offset < sizeof(uint64_t)) {
+                    fprintf(
+                        stderr, "Warp APIC error: memtile reloc target out of value blob at operation %u (reloc %u)\n",
+                        i, r
+                    );
+                    return false;
+                }
             }
             break;
         }
@@ -3305,7 +3433,7 @@ static bool apic_cpu_replay_stream(
 
         case APIC_OP_MEMTILE: {
             const APICMemtileRecord* rec = reinterpret_cast<const APICMemtileRecord*>(ptr);
-            const void* value = ptr + sizeof(APICMemtileRecord);
+            const uint8_t* value = ptr + sizeof(APICMemtileRecord);
             uint64_t total_bytes;
             if (!apic_mul_check(rec->count, rec->srcsize, &total_bytes)) {
                 fprintf(stderr, "Warp APIC error: memtile span overflow at operation %u\n", i);
@@ -3316,9 +3444,43 @@ static bool apic_cpu_replay_stream(
                 fprintf(stderr, "Warp APIC error: memtile pointer resolution failed at operation %u\n", i);
                 return false;
             }
+            const void* src_value = value;
+            if (rec->num_relocs > 0) {
+                fwd_scratch.assign(value, value + rec->srcsize);
+                const APICLaunchPtrLocation* relocs
+                    = reinterpret_cast<const APICLaunchPtrLocation*>(value + rec->srcsize);
+                for (uint32_t r = 0; r < rec->num_relocs; r++) {
+                    const APICLaunchPtrLocation* reloc = &relocs[r];
+                    uint64_t patched = 0;
+                    switch (reloc->kind) {
+                    case APIC_RELOC_DATA_PTR: {
+                        void* resolved = resolve_ptr(reloc->region_id, reloc->region_offset, 0);
+                        if (!resolved) {
+                            fprintf(
+                                stderr,
+                                "Warp APIC error: unresolved memtile DATA_PTR relocation (region=%d offset=%llu) at "
+                                "operation %u reloc %u\n",
+                                reloc->region_id, static_cast<unsigned long long>(reloc->region_offset), i, r
+                            );
+                            return false;
+                        }
+                        patched = reinterpret_cast<uint64_t>(resolved);
+                        break;
+                    }
+                    case APIC_RELOC_HANDLE:
+                        patched = remap_handle(reloc->region_offset);
+                        break;
+                    case APIC_RELOC_NULL:
+                        patched = 0;
+                        break;
+                    }
+                    memcpy(fwd_scratch.data() + reloc->value_byte_offset, &patched, sizeof(uint64_t));
+                }
+                src_value = fwd_scratch.data();
+            }
             // g_apic_state is null during replay, so this call executes
             // the actual memtile instead of re-recording it.
-            wp_memtile_host(dst, value, rec->srcsize, rec->count);
+            wp_memtile_host(dst, src_value, rec->srcsize, rec->count);
             break;
         }
 
@@ -4242,6 +4404,7 @@ bool wp_apic_state_save(APICState* state, const char* path, int target_arch, voi
     apic_write_nc<uint32_t>(metadata_section, static_cast<uint32_t>(state->bindings.size()));
     apic_write_nc<uint32_t>(metadata_section, static_cast<uint32_t>(state->mesh_records.size()));
     apic_write_nc<uint32_t>(metadata_section, static_cast<uint32_t>(state->ptr_locations.size()));
+    apic_write_nc<uint32_t>(metadata_section, static_cast<uint32_t>(state->data_relocations.size()));
 
     for (const auto& kv : state->modules) {
         const APICModule& m = kv.second;
@@ -4280,6 +4443,12 @@ bool wp_apic_state_save(APICState* state, const char* path, int target_arch, voi
         apic_write_nc<uint64_t>(metadata_section, loc.offset);
         apic_write_nc<uint64_t>(metadata_section, loc.stride);
         apic_write_nc<uint64_t>(metadata_section, loc.count);
+    }
+    for (const auto& reloc : state->data_relocations) {
+        apic_write_nc<uint32_t>(metadata_section, reloc.region_id);
+        apic_write_nc<uint64_t>(metadata_section, reloc.offset);
+        apic_write_nc<uint32_t>(metadata_section, reloc.target_region_id);
+        apic_write_nc<uint64_t>(metadata_section, reloc.target_offset);
     }
 
     // Build memory section

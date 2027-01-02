@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ctypes
+from bisect import bisect_right
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -62,6 +63,10 @@ class APICapture:
         # Keep view bounds independently of the backing allocation's dtype.
         # Partial overlaps are safe: loading reads IDs from the original snapshot.
         self._handle_locations: dict[int, set[tuple[int, int, int]]] = {}
+
+        # Typed wp.array / wp.indexedarray descriptor runs inside struct arrays:
+        # region_id -> set of (byte offset, stride, count, field_type).
+        self._array_field_locations: dict[int, set[tuple[int, int, int, object]]] = {}
 
         # Region ids whose backing was allocated by this capture's CUDA allocation
         # nodes. Their memory is gone once the capture ends, so capture_save
@@ -166,6 +171,26 @@ class APICapture:
                 offsets.extend(self._find_handle_offsets(var.type, base_offset + field_offset))
         return offsets
 
+    def _find_array_field_offsets(self, dtype, base_offset: int = 0) -> list[tuple[int, object]]:
+        """Recursively find ``(byte_offset, field_type)`` for array fields inside a struct."""
+        import warp._src.codegen  # noqa: PLC0415
+
+        if not isinstance(dtype, warp._src.codegen.Struct):
+            return []
+
+        array_cls = warp._src.types.array
+        indexedarray_cls = warp._src.types.indexedarray
+        fields: list[tuple[int, object]] = []
+        for field_name, var in dtype.vars.items():
+            field_offset = base_offset + getattr(dtype.ctype, field_name).offset
+            if warp._src.types.matches_array_class(var.type, array_cls) or warp._src.types.matches_array_class(
+                var.type, indexedarray_cls
+            ):
+                fields.append((field_offset, var.type))
+            elif isinstance(var.type, warp._src.codegen.Struct):
+                fields.extend(self._find_array_field_offsets(var.type, field_offset))
+        return fields
+
     def track_array(self, arr: warp.array | None) -> tuple[int, int]:
         """Register an array's base allocation as a memory region.
 
@@ -195,6 +220,7 @@ class APICapture:
                     f"({registered_capacity} and {base_capacity})"
                 )
             self._track_handle_locations(arr, region_id, byte_offset, base_capacity)
+            self._track_array_field_locations(arr, region_id, byte_offset, base_capacity)
             return region_id, byte_offset
 
         # Register new region in C++
@@ -225,51 +251,158 @@ class APICapture:
             self._transient_regions.add(region_id)
 
         self._track_handle_locations(arr, region_id, byte_offset, base_capacity)
+        self._track_array_field_locations(arr, region_id, byte_offset, base_capacity)
 
         return region_id, byte_offset
+
+    @staticmethod
+    def _iter_field_runs(
+        byte_offset: int,
+        shape: tuple[int, ...],
+        strides: tuple[int, ...],
+        is_contiguous: bool,
+        elem_size: int,
+        field_offsets: list[int],
+        field_size: int,
+        capacity: int,
+        bounds_error: str,
+    ):
+        """Yield ``(offset, stride, count)`` runs for fields addressed by a typed view."""
+        if not field_offsets or not shape or 0 in shape:
+            return
+
+        if is_contiguous:
+            rows = ((),)
+            count = 1
+            for dim in shape:
+                count *= dim
+            stride = elem_size
+        else:
+            rows = np.ndindex(shape[:-1])
+            count = shape[-1]
+            stride = strides[-1]
+        if stride == 0:
+            count = 1
+
+        for row in rows:
+            row_offset = byte_offset + sum(i * s for i, s in zip(row, strides, strict=False))
+            for field in field_offsets:
+                offset = row_offset + field
+                last = offset + (count - 1) * stride
+                if min(offset, last) < 0 or max(offset, last) + field_size > capacity:
+                    raise RuntimeError(bounds_error)
+                yield (min(offset, last), abs(stride) or 1, count)
+
+    def _track_handle_runs(
+        self,
+        dtype,
+        shape: tuple[int, ...],
+        strides: tuple[int, ...],
+        is_contiguous: bool,
+        region_id: int,
+        byte_offset: int,
+        capacity: int,
+    ) -> bool:
+        """Register handle field runs for a typed view and return whether any new run was added."""
+        if not self.apic_savable:
+            return False
+
+        fields = self._find_handle_offsets(dtype)
+        if not fields or not shape or 0 in shape:
+            return False
+
+        elem_size = warp._src.types.type_size_in_bytes(dtype)
+        handle_size = ctypes.sizeof(ctypes.c_uint64)
+        locations = self._handle_locations.setdefault(region_id, set())
+        added = False
+        for run in self._iter_field_runs(
+            byte_offset,
+            shape,
+            strides,
+            is_contiguous,
+            elem_size,
+            fields,
+            handle_size,
+            capacity,
+            "APIC handle view extends outside its backing allocation",
+        ):
+            if run not in locations:
+                locations.add(run)
+                self.runtime.core.wp_apic_register_ptr_location(self.apic_state, region_id, *run)
+                added = True
+        return added
 
     def _track_handle_locations(self, arr, region_id: int, byte_offset: int, capacity: int) -> None:
         """Register only handle fields addressed by this typed array view."""
         # Live CPU graphs replay the original handles. Relocation metadata and
         # its backing-allocation bounds checks are only needed for serialization.
+        self._track_handle_runs(arr.dtype, arr.shape, arr.strides, arr.is_contiguous, region_id, byte_offset, capacity)
+
+    def _track_array_field_runs(
+        self,
+        dtype,
+        shape: tuple[int, ...],
+        strides: tuple[int, ...],
+        is_contiguous: bool,
+        region_id: int,
+        byte_offset: int,
+        capacity: int,
+    ) -> bool:
+        """Register embedded array-field runs for a typed struct view and return whether any new run was added."""
         if not self.apic_savable:
-            return
+            return False
 
-        fields = self._find_handle_offsets(arr.dtype)
-        if not fields or not arr.size:
-            return
+        fields = self._find_array_field_offsets(dtype)
+        if not fields or not shape or 0 in shape:
+            return False
 
-        if arr.is_contiguous:
-            rows = ((),)
-            count = arr.size
-            stride = warp._src.types.type_size_in_bytes(arr.dtype)
-        else:
-            rows = np.ndindex(arr.shape[:-1])
-            count = arr.shape[-1]
-            stride = arr.strides[-1]
-        if stride == 0:
-            count = 1
+        elem_size = warp._src.types.type_size_in_bytes(dtype)
+        indexedarray_cls = warp._src.types.indexedarray
+        array_desc_size = ctypes.sizeof(warp._src.types.array_t)
+        indexed_desc_size = ctypes.sizeof(warp._src.types.indexedarray_t)
+        locations = self._array_field_locations.setdefault(region_id, set())
+        added = False
+        for field_offset, field_type in fields:
+            desc_size = (
+                indexed_desc_size
+                if warp._src.types.matches_array_class(field_type, indexedarray_cls)
+                else array_desc_size
+            )
+            for offset, stride, count in self._iter_field_runs(
+                byte_offset,
+                shape,
+                strides,
+                is_contiguous,
+                elem_size,
+                [field_offset],
+                desc_size,
+                capacity,
+                "APIC struct array-field view extends outside its backing allocation",
+            ):
+                entry = (offset, stride, count, field_type)
+                if entry not in locations:
+                    locations.add(entry)
+                    added = True
+        return added
 
-        handle_size = ctypes.sizeof(ctypes.c_uint64)
-        locations = self._handle_locations.setdefault(region_id, set())
-        for row in rows:
-            row_offset = byte_offset + sum(i * s for i, s in zip(row, arr.strides, strict=False))
-            for field in fields:
-                offset = row_offset + field
-                last = offset + (count - 1) * stride
-                if min(offset, last) < 0 or max(offset, last) + handle_size > capacity:
-                    raise RuntimeError("APIC handle view extends outside its backing allocation")
-                run = (min(offset, last), abs(stride) or 1, count)
-                if run not in locations:
-                    locations.add(run)
-                    self.runtime.core.wp_apic_register_ptr_location(self.apic_state, region_id, *run)
+    def _track_array_field_locations(self, arr, region_id: int, byte_offset: int, capacity: int) -> None:
+        """Register only embedded array fields addressed by this typed struct array view."""
+        self._track_array_field_runs(
+            arr.dtype, arr.shape, arr.strides, arr.is_contiguous, region_id, byte_offset, capacity
+        )
 
     def get_region_id(self, arr) -> int:
         """Get the region_id for an array (must have been tracked already)."""
         region_id, _ = self.track_array(arr)
         return region_id
 
-    def collect_region_mesh_ids(self, region_id: int, data_ptr: int, capacity: int) -> set[int]:
+    def collect_region_mesh_ids(
+        self,
+        region_id: int,
+        data_ptr: int,
+        capacity: int,
+        scanned_runs: set[tuple[int, tuple[int, int, int]]] | None = None,
+    ) -> set[int]:
         """Find live meshes in the typed handle slots of a region snapshot.
 
         Outputs can contain arbitrary bytes before their first write. A nonzero
@@ -279,6 +412,7 @@ class APICapture:
             region_id: The region whose handle views were tracked.
             data_ptr: Host address of the region's snapshot.
             capacity: Size of the snapshot in bytes.
+            scanned_runs: Optional set of ``(region_id, run)`` keys already scanned during this save.
         """
         locations = self._handle_locations.get(region_id)
         if not locations:
@@ -286,11 +420,229 @@ class APICapture:
 
         data = (ctypes.c_uint8 * capacity).from_address(data_ptr)
         candidates = set()
-        for offset, stride, count in locations:
+        for run in locations:
+            if scanned_runs is not None:
+                key = (region_id, run)
+                if key in scanned_runs:
+                    continue
+                scanned_runs.add(key)
+            offset, stride, count = run
             handles = np.ndarray((count,), dtype=np.uint64, buffer=data, offset=offset, strides=(stride,))
             candidates.update(np.unique(handles[handles != 0]).tolist())
         # Other resource kinds need their own serializers; only meshes are supported here.
         return {mesh_id for mesh_id in candidates if self.runtime.core.wp_apic_is_mesh(mesh_id)}
+
+    def _build_live_array_index(self) -> tuple[list[int], list[int], list[tuple[int, int, object]]]:
+        """Build a sorted interval index of live Warp base allocations on this capture's device."""
+        import gc  # noqa: PLC0415
+
+        array_cls = warp._src.types.array
+        by_key: dict[_RegionKey, tuple[int, int, object]] = {}
+        for obj in gc.get_objects():
+            if not isinstance(obj, array_cls):
+                continue
+            if getattr(obj, "device", None) != self.device:
+                continue
+            if not getattr(obj, "ptr", None):
+                continue
+            base, base_ptr, base_capacity, _ = self._find_base(obj)
+            if not base_ptr or not base_capacity or base_capacity <= 0:
+                continue
+            if getattr(base, "device", None) != self.device:
+                continue
+            origin = getattr(base, "_apic_capture_origin", None)
+            if origin is not None and origin != self.apic_state:
+                continue
+            key = self._region_key(base, base_ptr)
+            prev = by_key.get(key)
+            if prev is None or base_capacity > prev[1] - prev[0]:
+                by_key[key] = (base_ptr, base_ptr + base_capacity, base)
+
+        intervals = list(by_key.values())
+        intervals.sort(key=lambda item: (item[0], -item[1]))
+        starts = [item[0] for item in intervals]
+        prefix_max_end: list[int] = []
+        running_max = 0
+        for _, end, _ in intervals:
+            if end > running_max:
+                running_max = end
+            prefix_max_end.append(running_max)
+        return starts, prefix_max_end, intervals
+
+    def _resolve_snapshot_pointer(
+        self,
+        ptr: int,
+        span_start: int,
+        span_end: int,
+        snapshot_regions: dict[int, tuple[int, int]],
+        live_index_box: list,
+    ) -> tuple[int, int, int, bool] | None:
+        """Resolve a pointer read from a region snapshot to ``(region_id, offset, capacity, grew)``."""
+        best_rid = None
+        best_base = 0
+        best_cap = -1
+        for rid, (r_base, r_cap) in snapshot_regions.items():
+            if r_base <= ptr < r_base + r_cap and r_base <= span_start and span_end <= r_base + r_cap:
+                if r_cap > best_cap:
+                    best_rid = rid
+                    best_base = r_base
+                    best_cap = r_cap
+        if best_rid is not None:
+            return best_rid, ptr - best_base, best_cap, False
+
+        if not live_index_box:
+            live_index_box.append(self._build_live_array_index())
+        starts, prefix_max_end, intervals = live_index_box[0]
+        idx = bisect_right(starts, ptr) - 1
+        best_live = None
+        best_live_cap = -1
+        while idx >= 0 and prefix_max_end[idx] > ptr:
+            base_ptr, base_end, base = intervals[idx]
+            if base_ptr <= ptr < base_end and base_ptr <= span_start and span_end <= base_end:
+                cap = base_end - base_ptr
+                if cap > best_live_cap:
+                    best_live = (base_ptr, cap, base)
+                    best_live_cap = cap
+            idx -= 1
+        if best_live is None:
+            return None
+
+        base_ptr, base_cap, base = best_live
+        target_rid, _ = self.track_array(base)
+        prev = snapshot_regions.get(target_rid)
+        grew = prev is None or base_cap > prev[1]
+        if grew:
+            snapshot_regions[target_rid] = (base_ptr, base_cap)
+        target_cap = snapshot_regions[target_rid][1]
+        return target_rid, ptr - base_ptr, target_cap, grew
+
+    def collect_region_array_relocations(
+        self,
+        region_id: int,
+        data_ptr: int,
+        capacity: int,
+        snapshot_regions: dict[int, tuple[int, int]],
+        scanned_runs: set[tuple[int, tuple[int, int, int, object]]],
+        emitted_relocs: set[tuple[int, int]],
+        live_index_box: list,
+    ) -> set[int]:
+        """Discover embedded array pointers inside a snapshotted struct region and register data relocations.
+
+        Returns the set of target region IDs that need snapshotting or additional handle/array scans.
+        """
+        locations = self._array_field_locations.get(region_id)
+        if not locations:
+            return set()
+
+        array_t = warp._src.types.array_t
+        indexedarray_t = warp._src.types.indexedarray_t
+        indexedarray_cls = warp._src.types.indexedarray
+        max_dims = warp._src.types.ARRAY_MAX_DIMS
+        ptr_size = ctypes.sizeof(ctypes.c_void_p)
+        touched_regions: set[int] = set()
+
+        def _register_array_descriptor(desc, desc_offset: int, elem_dtype) -> None:
+            ndim = int(desc.ndim)
+            if ndim <= 0 or ndim > max_dims:
+                return
+            shape = tuple(int(desc.shape[d]) for d in range(ndim))
+            if any(dim < 0 for dim in shape):
+                return
+            strides = tuple(int(desc.strides[d]) for d in range(ndim))
+            elem_size = warp._src.types.type_size_in_bytes(elem_dtype)
+            if 0 in shape:
+                min_rel = 0
+                max_rel = 0
+            else:
+                min_rel = sum((dim - 1) * st for dim, st in zip(shape, strides, strict=True) if st < 0)
+                max_rel = sum((dim - 1) * st for dim, st in zip(shape, strides, strict=True) if st > 0) + elem_size
+
+            is_contiguous = strides == warp._src.types.strides_from_shape(shape, elem_dtype)
+            for ptr_value, field_off in (
+                (int(desc.data), array_t.data.offset),
+                (int(desc.grad), array_t.grad.offset),
+            ):
+                if not ptr_value:
+                    continue
+                dst_slot = desc_offset + field_off
+                if (region_id, dst_slot) in emitted_relocs:
+                    continue
+                resolved = self._resolve_snapshot_pointer(
+                    ptr_value, ptr_value + min_rel, ptr_value + max_rel, snapshot_regions, live_index_box
+                )
+                if resolved is None:
+                    continue
+                target_rid, target_off, target_cap, grew = resolved
+                emitted_relocs.add((region_id, dst_slot))
+                self.runtime.core.wp_apic_register_data_relocation(
+                    self.apic_state, region_id, dst_slot, target_rid, target_off
+                )
+                added_handles = self._track_handle_runs(
+                    elem_dtype, shape, strides, is_contiguous, target_rid, target_off, target_cap
+                )
+                added_arrays = self._track_array_field_runs(
+                    elem_dtype, shape, strides, is_contiguous, target_rid, target_off, target_cap
+                )
+                if grew or added_handles or added_arrays:
+                    touched_regions.add(target_rid)
+
+        for run in list(locations):
+            key = (region_id, run)
+            if key in scanned_runs:
+                continue
+            scanned_runs.add(key)
+            offset, stride, count, field_type = run
+            is_indexed = warp._src.types.matches_array_class(field_type, indexedarray_cls)
+            elem_dtype = field_type.dtype
+            for i in range(count):
+                slot_off = offset + i * stride
+                if is_indexed:
+                    desc = indexedarray_t.from_address(data_ptr + slot_off)
+                    _register_array_descriptor(desc.data, slot_off + indexedarray_t.data.offset, elem_dtype)
+                    ndim = int(desc.data.ndim)
+                    if 0 < ndim <= max_dims:
+                        for d in range(ndim):
+                            idx_ptr = desc.indices[d]
+                            idx_len = int(desc.shape[d])
+                            if not idx_ptr or idx_len < 0:
+                                continue
+                            dst_slot = slot_off + indexedarray_t.indices.offset + d * ptr_size
+                            if (region_id, dst_slot) in emitted_relocs:
+                                continue
+                            idx_bytes = idx_len * ctypes.sizeof(ctypes.c_int32)
+                            resolved = self._resolve_snapshot_pointer(
+                                idx_ptr, idx_ptr, idx_ptr + idx_bytes, snapshot_regions, live_index_box
+                            )
+                            if resolved is None:
+                                continue
+                            target_rid, target_off, _target_cap, grew = resolved
+                            emitted_relocs.add((region_id, dst_slot))
+                            self.runtime.core.wp_apic_register_data_relocation(
+                                self.apic_state, region_id, dst_slot, target_rid, target_off
+                            )
+                            if grew:
+                                touched_regions.add(target_rid)
+                else:
+                    desc = array_t.from_address(data_ptr + slot_off)
+                    _register_array_descriptor(desc, slot_off, elem_dtype)
+
+        return touched_regions
+
+    def build_memtile_relocs(self, dtype, value, packed_value) -> list | None:
+        """Build APICLaunchPtrLocation tuples for a contiguous struct fill holding array fields."""
+        if not self.apic_savable or not self._find_array_field_offsets(dtype):
+            return None
+        relocs: list = []
+        self._walk_value_pointers(dtype, value, packed_value, 0, relocs)
+        if not any(kind != APIC_RELOC_NULL for _, _, _, kind in relocs):
+            return None
+        for _, region_id, _, kind in relocs:
+            if kind == APIC_RELOC_DATA_PTR and region_id < 0:
+                raise RuntimeError(
+                    f"APIC capture cannot fill an array on {self.device} with a struct referencing "
+                    "an array on another device."
+                )
+        return relocs
 
     # ---- APICLaunchInfo construction ----
 
