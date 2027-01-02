@@ -10,7 +10,7 @@ from warp._src.codegen import WarpCodegenError
 from warp.tests.unittest_utils import add_function_test, get_cpu_test_devices, get_test_devices
 
 
-def make_ldlt_kernel(n, dtype, upper=False, view=False, helper=False, backward=False, mathdx=True):
+def make_ldlt_kernel(n, dtype, upper=False, view=False, helper=False, backward=False, mathdx=True, fuse_fp=True):
     @wp.func
     def factor_helper(matrix: wp.tile[dtype, n, n]):
         if wp.static(upper):
@@ -40,7 +40,9 @@ def make_ldlt_kernel(n, dtype, upper=False, view=False, helper=False, backward=F
         wp.tile_store(pivots[batch], p)
         wp.tile_store(status[batch], info)
 
-    wp.set_module_options({"enable_backward": backward, "enable_mathdx_solver": mathdx}, module=factor_kernel.module)
+    wp.set_module_options(
+        {"enable_backward": backward, "enable_mathdx_solver": mathdx, "fuse_fp": fuse_fp}, module=factor_kernel.module
+    )
     return factor_kernel
 
 
@@ -364,6 +366,224 @@ def test_ldlt_large_pivot_rhs(test, device):
             np.testing.assert_allclose(gradient.T if upper else gradient, expected, rtol=1e-5, atol=0)
 
 
+def run_ldlt_forward(matrix, dtype, upper, device, *, block_dim=64, fuse_fp=True):
+    n = matrix.shape[0]
+    a = wp.array(ldlt_input(matrix[None], upper, False), dtype=dtype, device=device)
+    factors = wp.empty_like(a)
+    pivots = wp.empty((1, n), dtype=wp.int32, device=device)
+    status = wp.empty((1, 1), dtype=wp.int32, device=device)
+    wp.launch_tiled(
+        make_ldlt_kernel(n, dtype, upper=upper, fuse_fp=fuse_fp),
+        dim=1,
+        inputs=[a, factors, pivots, status],
+        block_dim=block_dim,
+        device=device,
+    )
+    return factors.numpy()[0], pivots.numpy()[0], status.numpy()
+
+
+def run_ldlt_backward(matrix, seed_lower, dtype, upper, device, *, block_dim=64, fuse_fp=True):
+    n = matrix.shape[0]
+    a = wp.array(ldlt_input(matrix[None], upper, False), dtype=dtype, device=device, requires_grad=True)
+    factors = wp.empty((1, n, n), dtype=dtype, device=device, requires_grad=True)
+    pivots = wp.empty((1, n), dtype=wp.int32, device=device)
+    status = wp.empty((1, 1), dtype=wp.int32, device=device)
+    with wp.Tape() as tape:
+        wp.launch_tiled(
+            make_ldlt_kernel(n, dtype, upper=upper, backward=True, fuse_fp=fuse_fp),
+            dim=1,
+            inputs=[a, factors, pivots, status],
+            block_dim=block_dim,
+            device=device,
+        )
+    seed_arr = seed_lower.T if upper else seed_lower
+    seed = wp.array(seed_arr[None], dtype=dtype, device=device)
+    tape.backward(grads={factors: seed})
+    grad = a.grad.numpy()[0]
+    return (grad.T if upper else grad), pivots.numpy()[0], status.numpy()
+
+
+def test_ldlt_pivot_residual_overflow(test, device):
+    """Return finite 2-by-2 pivot factors and gradients when intermediate back-substitution overflows."""
+    precision_cases = (
+        {
+            "dtype": wp.float32,
+            "prec": np.float32,
+            "rtol": 1e-5,
+            "res": (1e38, 1.5e38, -0.5e38, 2.8e38, -3.0e38),
+            "inv_h": 2.0**127,
+            "prod": (2e38, 3.2e38, 3.0e38),
+            "fma": (2.0**104, 2.0**-13, 2.0**-23, 2**24 - 2, -1.75 * 2.0**127, 2.0**24 * (1.0 + 2.0**-13)),
+            "bnd": (1e38, 2e38),
+        },
+        {
+            "dtype": wp.float64,
+            "prec": np.float64,
+            "rtol": 1e-12,
+            "res": (5e307, 8e307, -2.5e307, 1.5e308, -1.5e308),
+            "inv_h": 2.0**1023,
+            "prod": (1e308, 1.6e308, 1.5e308),
+            "fma": (2.0**971, 2.0**-28, 2.0**-52, 2**53 - 2, -1.875 * 2.0**1023, 2.0**53 * (1.0 + 2.0**-28)),
+            "bnd": (5e307, 1e308),
+        },
+    )
+
+    for cfg in precision_cases:
+        dtype, prec, rtol = cfg["dtype"], cfg["prec"], cfg["rtol"]
+        b_val, c_val, w0_val, w1_val, g_val = cfg["res"]
+        exp_x1 = float(prec(w0_val)) / float(prec(b_val))
+        exp_x0 = (float(prec(w1_val)) / float(prec(b_val))) - (float(prec(c_val)) / float(prec(b_val))) * exp_x1
+        exp_schur = float(prec(g_val)) - exp_x0 * float(prec(w0_val)) - exp_x1 * float(prec(w1_val))
+
+        h = cfg["inv_h"]
+        inv_matrix = np.array(
+            [[0.0, 0.5, 0.375], [0.5, 0.25 * h, 1.125 * h], [0.375, 1.125 * h, 1.5 * h]],
+            dtype=prec,
+        )
+        fwd_cases = (
+            (
+                np.array([[0, b_val, w0_val], [b_val, c_val, w1_val], [w0_val, w1_val, g_val]], dtype=prec),
+                [exp_x0, exp_x1],
+                exp_schur,
+                True,
+            ),
+            # Finite precomputed 2x2 inverse coefficients whose linear combination overflows (fuse_fp=False).
+            (inv_matrix, [1.875 * h, 0.75], -0.046875 * h, False),
+        )
+
+        c_big, w1_fwd, w1_bwd = cfg["prod"]
+        s_val, t_val, b_fma, w1_mul, exp_fma_x0, exp_fma_x1 = cfg["fma"]
+        c_fma = prec(s_val * (1.0 - t_val))
+        w0_fma = prec(2.0 * (1.0 + t_val))
+        w1_fma = prec(w1_mul * s_val)
+        w0_q, w1_q = cfg["bnd"]
+        exp_bnd_x1 = float(prec(w0_q)) / 0.5
+        exp_bnd_x0 = (float(prec(w1_q)) - 0.25 * exp_bnd_x1) / 0.5
+
+        bwd_cases = (
+            (
+                np.array(
+                    [[0, b_val, 0, 0], [b_val, c_val, w1_val, 0], [0, w1_val, b_val, 0], [0, 0, 0, 1]], dtype=prec
+                ),
+                (w0_val, w1_val),
+                (exp_x0, exp_x1),
+                [-2, -2, 2, 3],
+                True,
+            ),
+            (
+                # Keep |A[2, 0]| < |A[1, 0]| to avoid a first-column pivot tie.
+                np.array(
+                    [[0, 0.5, 0.4375, 0], [0.5, c_big, w1_fwd, 0], [0.4375, w1_fwd, w1_fwd, 0], [0, 0, 0, 1]],
+                    dtype=prec,
+                ),
+                (1.0, w1_bwd),
+                (-float(prec(c_big)), 2.0),
+                [-2, -2, 2, 3],
+                True,
+            ),
+            (
+                # Explicit FMA preserves near-cancellation in the product-overflow fallback even with fuse_fp=False.
+                np.array(
+                    [[0, b_fma, 0, 0], [b_fma, c_fma, 1.75 * s_val, 0], [0, 1.75 * s_val, 1, 0], [0, 0, 0, 1]],
+                    dtype=prec,
+                ),
+                (w0_fma, w1_fma),
+                (exp_fma_x0, exp_fma_x1),
+                [-2, -2, 2, 3],
+                False,
+            ),
+            (
+                np.array([[0, 0.5, 0], [0.5, 0.25, 0], [0, 0, 1]], dtype=prec),
+                (w0_q, w1_q),
+                (exp_bnd_x0, exp_bnd_x1),
+                [-2, -2, 2],
+                True,
+            ),
+        )
+
+        for upper in (False, True):
+            with test.subTest(dtype=dtype.__name__, upper=upper):
+                for matrix, exp_mult, exp_d22, fuse_fp in fwd_cases:
+                    factors, pivots, status = run_ldlt_forward(matrix, dtype, upper, device, fuse_fp=fuse_fp)
+                    np.testing.assert_array_equal(status, 0)
+                    np.testing.assert_array_equal(pivots, [-2, -2, 2])
+                    lower, block_diagonal, _, _ = unpack_ldlt(test, factors.astype(np.float64), pivots, upper)
+                    np.testing.assert_allclose(lower[2, :2], exp_mult, rtol=rtol)
+                    np.testing.assert_allclose(block_diagonal[2, 2], exp_d22, rtol=rtol)
+
+                for matrix, seed_pair, exp_pair, exp_pivots, fuse_fp in bwd_cases:
+                    n = matrix.shape[0]
+                    seed_lower = np.zeros((n, n), dtype=prec)
+                    seed_lower[n - 1, :2] = seed_pair
+                    grad, pivots, status = run_ldlt_backward(matrix, seed_lower, dtype, upper, device, fuse_fp=fuse_fp)
+                    np.testing.assert_array_equal(status, 0)
+                    np.testing.assert_array_equal(pivots, exp_pivots)
+                    expected = np.zeros((n, n), dtype=np.float64)
+                    expected[n - 1, :2] = exp_pair
+                    np.testing.assert_allclose(grad, expected, rtol=rtol, atol=0)
+
+
+def test_ldlt_extreme_adjoint_seeds(test, device):
+    """Preserve finite diagonal and off-diagonal gradients near the dtype's range and subnormals."""
+    for dtype, prec, big_seed, rtol in (
+        (wp.float32, np.float32, 3e38, 1e-5),
+        (wp.float64, np.float64, 1.5e308, 1e-12),
+    ):
+        big = prec(big_seed)
+        sub_unit = np.nextafter(prec(0), prec(1))
+        mat_1x1 = np.array([[1.0]], dtype=prec)
+        mat_tril = np.array([[1.0, 0.5], [0.5, 1.25]], dtype=prec)
+        mat_swap = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=prec)
+
+        large_cases = (
+            (mat_1x1, np.array([[big]], dtype=prec), np.array([[float(big)]])),
+            (
+                mat_tril,
+                np.array([[0.0, 0.0], [0.0, big]], dtype=prec),
+                np.array([[0.25 * float(big), 0.0], [-float(big), float(big)]]),
+            ),
+            (
+                mat_tril,
+                np.array([[0.0, 0.0], [big, 0.0]], dtype=prec),
+                np.array([[-0.5 * float(big), 0.0], [float(big), 0.0]]),
+            ),
+            (mat_swap, np.array([[0.0, 0.0], [big, 0.0]], dtype=prec), np.array([[0.0, 0.0], [float(big), 0.0]])),
+        )
+
+        # Preserve subnormals wherever hardware does not flush them (FP64 on CPU/CUDA and FP32 on CPU;
+        # CUDA atom.add.f32 flushes FP32 subnormals to zero).
+        check_subnormals = dtype == wp.float64 or device.is_cpu
+        subnormal_cases = (
+            (
+                mat_tril,
+                np.array([[0.0, 0.0], [sub_unit * prec(2), 0.0]], dtype=prec),
+                np.array([[-sub_unit, 0.0], [sub_unit * prec(2), 0.0]], dtype=prec),
+            ),
+            *(
+                (
+                    mat_swap,
+                    np.array([[0.0, 0.0], [sub_unit * prec(m), 0.0]], dtype=prec),
+                    np.array([[0.0, 0.0], [sub_unit * prec(m), 0.0]], dtype=prec),
+                )
+                for m in (1, 3)
+            ),
+            *(
+                (mat_1x1, np.array([[sub_unit * prec(m)]], dtype=prec), np.array([[sub_unit * prec(m)]], dtype=prec))
+                for m in (1, 3)
+            ),
+        )
+
+        for upper in (False, True):
+            with test.subTest(dtype=dtype.__name__, upper=upper):
+                for matrix, seed_lower, expected in large_cases:
+                    grad, _, _ = run_ldlt_backward(matrix, seed_lower, dtype, upper, device, block_dim=32)
+                    np.testing.assert_allclose(grad, expected, rtol=rtol, atol=0)
+                if check_subnormals:
+                    for matrix, seed_lower, expected in subnormal_cases:
+                        grad, _, _ = run_ldlt_backward(matrix, seed_lower, dtype, upper, device, block_dim=32)
+                        np.testing.assert_array_equal(grad, expected)
+
+
 class TestTileLDLT(unittest.TestCase):
     def test_invalid_arguments(self):
         """Reject nonsquare tiles, integer tiles, and invalid triangle selectors."""
@@ -400,6 +620,8 @@ for name, function in (
     ("test_ldlt_scaling", test_ldlt_scaling),
     ("test_ldlt_mixed_scale", test_ldlt_mixed_scale),
     ("test_ldlt_large_pivot_rhs", test_ldlt_large_pivot_rhs),
+    ("test_ldlt_pivot_residual_overflow", test_ldlt_pivot_residual_overflow),
+    ("test_ldlt_extreme_adjoint_seeds", test_ldlt_extreme_adjoint_seeds),
 ):
     add_function_test(TestTileLDLT, name, function, devices=get_test_devices())
     add_function_test(

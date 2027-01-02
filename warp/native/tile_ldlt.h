@@ -31,12 +31,62 @@ inline CUDA_CALLABLE T ldlt_pivot_quotient(T numerator, bool numerator_halved, T
     return numerator_halved ? T(2) * quotient : T(0.5) * quotient;
 }
 
+// Return (r - q * x1) / p when |q| <= |p| and multiplier = q / p.
+// Uses r / p - multiplier * x1 unless r / p overflows on its own, in which
+// case |p| < 1 keeps q * x1 finite so the direct residual form is safe.
+template <typename T> inline CUDA_CALLABLE T ldlt_pivot_back_substitute_bounded(T r, T q, T multiplier, T x1, T p)
+{
+    const T quotient = r / p;
+    if (wp::isfinite(quotient) || !wp::isfinite(r) || !wp::isfinite(p) || !wp::isfinite(x1) || p == T(0))
+        return quotient - multiplier * x1;
+    return (r - q * x1) / p;
+}
+
+// Return (r - q * x1) / p when |q| > |p|, avoiding intermediate overflow in
+// q * x1 or r - q * x1 when the exact quotient is representable.
+template <typename T> inline CUDA_CALLABLE T ldlt_pivot_residual_quotient(T r, T q, T x1, T p)
+{
+    const T product = q * x1;
+    const T residual = r - product;
+    if (wp::isfinite(residual) || !wp::isfinite(r) || !wp::isfinite(q) || !wp::isfinite(x1) || !wp::isfinite(p)
+        || p == T(0))
+        return residual / p;
+
+    if (wp::isfinite(product)) {
+        // Both r and q * x1 are finite, so |r - q * x1| <= 2 * max_finite.
+        if (wp::abs(p) <= T(1))
+            return residual / p;
+        const T half_residual = T(0.5) * r - T(0.5) * product;
+        return half_residual / (T(0.5) * p);
+    }
+
+    // q * x1 overflowed for finite operands, so |q| > 1 and |x1| > 1. Scaling
+    // by 2^-65 (FP32) or 2^-513 (FP64) keeps every significant intermediate
+    // normal and bounded well below overflow, and an explicit fused multiply-add
+    // preserves cancellation even when contraction is disabled.
+    T down;
+    T up;
+    T scaled_residual;
+    if constexpr (sizeof(T) == sizeof(double)) {
+        down = T(0x1p-513);
+        up = T(0x1p+513);
+        scaled_residual = fma(-(down * q), down * x1, down * (down * r));
+    } else {
+        down = T(0x1p-65f);
+        up = T(0x1p+65f);
+        scaled_residual = fmaf(-(down * q), down * x1, down * (down * r));
+    }
+    if (wp::abs(p) > T(1))
+        return up * (scaled_residual / (down * p));
+    return up * ((up * scaled_residual) / p);
+}
+
 // Solve [[a, b], [b, c]] * [x0, x1]^T = [w0, w1]^T for a 2x2 diagonal block.
 // Eliminate with the larger of |a| and |b| so that the multiplier is at most
 // one in magnitude. Unlike scaling every entry by b, no intermediate ratio
-// such as c / b can overflow while the solution itself is finite, and the
-// differences are halved near the dtype's range so that large right-hand
-// sides do not overflow either.
+// such as c / b can overflow while the solution itself is finite, and both
+// elimination differences and back-substitution residuals avoid intermediate
+// overflow near the dtype's range.
 template <typename T> inline CUDA_CALLABLE void ldlt_solve_pivot_block(T a, T b, T c, T w0, T w1, T& x0, T& x1)
 {
     bool numerator_halved;
@@ -47,7 +97,7 @@ template <typename T> inline CUDA_CALLABLE void ldlt_solve_pivot_block(T a, T b,
         const T denominator = ldlt_pivot_difference(c, multiplier, b, denominator_halved);
         x1 = ldlt_pivot_quotient(numerator, numerator_halved, denominator, denominator_halved);
         // (w0 - b * x1) / a, with b / a bounded by one.
-        x0 = w0 / a - multiplier * x1;
+        x0 = ldlt_pivot_back_substitute_bounded(w0, b, multiplier, x1, a);
     } else {
         const T multiplier = a / b;
         const T numerator = ldlt_pivot_difference(w0, multiplier, w1, numerator_halved);
@@ -55,10 +105,10 @@ template <typename T> inline CUDA_CALLABLE void ldlt_solve_pivot_block(T a, T b,
         x1 = ldlt_pivot_quotient(numerator, numerator_halved, denominator, denominator_halved);
         if (wp::abs(c) <= wp::abs(b)) {
             // (w1 - c * x1) / b, with c / b bounded by one.
-            x0 = w1 / b - (c / b) * x1;
+            x0 = ldlt_pivot_back_substitute_bounded(w1, c, c / b, x1, b);
         } else {
-            // c / b can overflow here, so keep the product form.
-            x0 = (w1 - c * x1) / b;
+            // c / b can overflow here, so keep the product form with overflow fallback.
+            x0 = ldlt_pivot_residual_quotient(w1, c, x1, b);
         }
     }
 }
@@ -296,18 +346,22 @@ CUDA_CALLABLE void tile_ldlt(TileA& A, TileLD& LD, TilePivots& pivots, TileInfo&
                 const T second_value = LD.data(idx(i, k + 1));
                 LD.data(idx(k + 1, i)) = second_value;
                 if (inverse[3] != T(0)) {
-                    LD.data(idx(i, k)) = first_value * inverse[0] + second_value * inverse[1];
-                    LD.data(idx(i, k + 1)) = first_value * inverse[1] + second_value * inverse[2];
-                } else {
-                    T first_multiplier;
-                    T second_multiplier;
-                    ldlt_solve_pivot_block(
-                        LD.data(idx(k, k)), LD.data(idx(k + 1, k)), LD.data(idx(k + 1, k + 1)), first_value,
-                        second_value, first_multiplier, second_multiplier
-                    );
-                    LD.data(idx(i, k)) = first_multiplier;
-                    LD.data(idx(i, k + 1)) = second_multiplier;
+                    const T first_multiplier = first_value * inverse[0] + second_value * inverse[1];
+                    const T second_multiplier = first_value * inverse[1] + second_value * inverse[2];
+                    if (wp::isfinite(first_multiplier) && wp::isfinite(second_multiplier)) {
+                        LD.data(idx(i, k)) = first_multiplier;
+                        LD.data(idx(i, k + 1)) = second_multiplier;
+                        continue;
+                    }
                 }
+                T first_multiplier;
+                T second_multiplier;
+                ldlt_solve_pivot_block(
+                    LD.data(idx(k, k)), LD.data(idx(k + 1, k)), LD.data(idx(k + 1, k + 1)), first_value, second_value,
+                    first_multiplier, second_multiplier
+                );
+                LD.data(idx(i, k)) = first_multiplier;
+                LD.data(idx(i, k + 1)) = second_multiplier;
             }
         }
         WP_TILE_SYNC();
@@ -395,6 +449,7 @@ CUDA_CALLABLE void adj_tile_ldlt(
     __shared__ T work[n * n];
     __shared__ int blocks[n];
     __shared__ int permutation[n];
+    __shared__ int scale_flags;
 #else
     T work_local[WP_TILE_BLOCK_DIM == 1 ? n * n : 1];
     int blocks_local[WP_TILE_BLOCK_DIM == 1 ? n : 1];
@@ -410,6 +465,9 @@ CUDA_CALLABLE void adj_tile_ldlt(
 #endif
     WP_TILE_SYNC();
     if (WP_TILE_THREAD_IDX == 0) {
+#if defined(__CUDA_ARCH__)
+        scale_flags = 0;
+#endif
         for (int i = 0; i < n; ++i)
             permutation[i] = i;
         for (int k = 0; k < n;) {
@@ -437,13 +495,15 @@ CUDA_CALLABLE void adj_tile_ldlt(
         return value;
     };
 
+    constexpr T small_threshold = sizeof(T) == sizeof(double) ? T(0x1p-512) : T(0x1p-64f);
+    constexpr T large_threshold = sizeof(T) == sizeof(double) ? T(0x1p+512) : T(0x1p+64f);
     for (int index = WP_TILE_THREAD_IDX; index < n * n; index += WP_TILE_BLOCK_DIM) {
         const int i = index / n;
         const int j = index % n;
         if (i >= j) {
             T value;
             if (i == j) {
-                value = T(2) * adj_LD.grad(idx(i, j));
+                value = adj_LD.grad(idx(i, i));
             } else if (blocks[i] == blocks[j]) {
                 value = adj_LD.grad(idx(i, j));
             } else {
@@ -462,7 +522,44 @@ CUDA_CALLABLE void adj_tile_ldlt(
                 }
             }
             work[i * n + j] = value;
-            work[j * n + i] = value;
+            if (i > j)
+                work[j * n + i] = value;
+#if defined(__CUDA_ARCH__)
+            const T magnitude = wp::abs(value);
+            if (magnitude > T(0) && magnitude < small_threshold)
+                atomicOr(&scale_flags, 1);
+            else if (magnitude > large_threshold)
+                atomicOr(&scale_flags, 2);
+#endif
+        }
+    }
+    WP_TILE_SYNC();
+
+    // Keep the 2 * E_bar scale through both triangular solves only when small
+    // entries risk gradual underflow and no entry is near overflow; otherwise
+    // halve off-diagonals to work on E_bar directly without doubling diagonals
+    // or summing full off-diagonal terms before halving.
+#if defined(__CUDA_ARCH__)
+    const bool double_diagonal = scale_flags == 1;
+#else
+    bool has_small = false;
+    bool has_large = false;
+    for (int index = 0; index < n * n; ++index) {
+        const T magnitude = wp::abs(work[index]);
+        if (magnitude > T(0) && magnitude < small_threshold)
+            has_small = true;
+        else if (magnitude > large_threshold)
+            has_large = true;
+    }
+    const bool double_diagonal = has_small && !has_large;
+#endif
+    if (double_diagonal) {
+        for (int i = WP_TILE_THREAD_IDX; i < n; i += WP_TILE_BLOCK_DIM)
+            work[i * n + i] *= T(2);
+    } else {
+        for (int index = WP_TILE_THREAD_IDX; index < n * n; index += WP_TILE_BLOCK_DIM) {
+            if (index / n != index % n)
+                work[index] *= T(0.5);
         }
     }
     WP_TILE_SYNC();
@@ -509,10 +606,16 @@ CUDA_CALLABLE void adj_tile_ldlt(
         const int row = blocks[i];
         const int col = blocks[j];
         T value = T(0);
-        if (i == j)
-            value = T(0.5) * work[row * n + row];
-        else if (Upper ? i < j : i > j)
-            value = T(0.5) * (work[row * n + col] + work[col * n + row]);
+        if (i == j) {
+            value = double_diagonal ? T(0.5) * work[row * n + row] : work[row * n + row];
+        } else if (Upper ? i < j : i > j) {
+            const T a = work[row * n + col];
+            const T b = work[col * n + row];
+            if (double_diagonal)
+                value = wp::max(wp::abs(a), wp::abs(b)) > T(1) ? T(0.5) * a + T(0.5) * b : T(0.5) * (a + b);
+            else
+                value = a + b;
+        }
         contribution.data[reg] = value;
     }
     adj_A.grad_add(contribution);
