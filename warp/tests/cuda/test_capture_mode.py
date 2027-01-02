@@ -150,8 +150,8 @@ def fill_kernel(a: wp.array[float], value: float):
     a[i] = value
 
 
-def test_relaxed_capture_failed_graph_launch_releases_exec(test, device):
-    """Verify that a graph can be launched after its first launch fails inside a relaxed capture.
+def test_relaxed_capture_failed_graph_upload_releases_exec(test, device):
+    """Verify that a graph can be launched after a failed upload inside a relaxed capture.
 
     Relaxed capture allows instantiating the graph but not uploading it to the capturing
     stream. A graph that allocates memory can have only one executable at a time, so the
@@ -165,10 +165,20 @@ def test_relaxed_capture_failed_graph_launch_releases_exec(test, device):
             a = wp.empty(16, dtype=float)
             wp.launch(fill_kernel, dim=16, inputs=[a, 3.0])
 
+        # Call wp_cuda_graph_create_exec directly because capture_launch() on a capturing
+        # stream inserts a child graph rather than instantiating and uploading an executable.
         # The rejected upload prints a native error, which can reach the output check on Windows.
-        with suppress_native_error_output(), test.assertRaisesRegex(RuntimeError, "Graph creation error"):
+        graph_exec = ctypes.c_void_p()
+        with suppress_native_error_output(), test.assertRaisesRegex(RuntimeError, "CUDA graph capture failed"):
             with wp.ScopedCapture(capture_mode=wp.CaptureMode.RELAXED, force_module_load=False):
-                wp.capture_launch(capture.graph)
+                created = wp._src.context.runtime.core.wp_cuda_graph_create_exec(
+                    device.context,
+                    wp.get_stream(device).cuda_stream,
+                    capture.graph.graph,
+                    ctypes.byref(graph_exec),
+                )
+                test.assertFalse(created)
+                test.assertIsNone(graph_exec.value)
 
         wp.capture_launch(capture.graph)
         np.testing.assert_array_equal(a.numpy(), np.full(16, 3.0, dtype=np.float32))
@@ -199,8 +209,8 @@ add_function_test(
 )
 add_function_test(
     TestCaptureMode,
-    "test_relaxed_capture_failed_graph_launch_releases_exec",
-    test_relaxed_capture_failed_graph_launch_releases_exec,
+    "test_relaxed_capture_failed_graph_upload_releases_exec",
+    test_relaxed_capture_failed_graph_upload_releases_exec,
     devices=get_selected_cuda_test_devices_with_mempool(),
 )
 

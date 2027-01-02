@@ -34,6 +34,7 @@ from warp.tests.unittest_utils import (
     get_test_devices_with_cuda_graph_module_load,
     get_test_devices_with_graph_capture_allocation_and_cuda_graph_module_load,
     run_python_subprocess,
+    suppress_native_error_output,
 )
 
 
@@ -81,6 +82,12 @@ def copy_kernel(src: wp.array[float], dst: wp.array[float]):
 def accum_kernel(a: wp.array[float], b: wp.array[float]):
     tid = wp.tid()
     a[tid] = a[tid] + b[tid]
+
+
+@wp.kernel
+def add_scalar_kernel(a: wp.array[float], value: float):
+    tid = wp.tid()
+    a[tid] = a[tid] + value
 
 
 @wp.kernel
@@ -2081,6 +2088,254 @@ def test_cuda_graph_topo_alloc_free_serializes_dependent_streams_only(test, devi
         assert _nodes_independent(node7, node8)
 
 
+def test_cuda_graph_capture_launch_ordering(test, device):
+    """Verify that capture_launch() inside a CUDA capture preserves execution order and graph independence."""
+    n = 4
+    with wp.ScopedDevice(device):
+        a = wp.ones(n, dtype=float)
+        wp.load_module(device=device)
+
+        # Capture an inner graph that has not been instantiated yet, plus one launched beforehand.
+        with wp.ScopedCapture(force_module_load=False) as inner_fresh:
+            wp.launch(add_scalar_kernel, dim=n, inputs=[a, 3.0])
+
+        with wp.ScopedCapture(force_module_load=False) as inner_launched:
+            wp.launch(add_scalar_kernel, dim=n, inputs=[a, 3.0])
+        a.fill_(1.0)
+        wp.capture_launch(inner_launched.graph)
+        assert_np_equal(a.numpy(), np.full(n, 4.0, dtype=np.float32))
+
+        for label, inner_graph in (("fresh", inner_fresh.graph), ("launched", inner_launched.graph)):
+            with test.subTest(inner=label):
+                with wp.ScopedCapture(force_module_load=False) as outer:
+                    wp.launch(scale_kernel, dim=n, inputs=[a, a, 2.0])
+                    wp.capture_launch(inner_graph)
+                    wp.launch(scale_kernel, dim=n, inputs=[a, a, 5.0])
+
+                # Non-commutative check: ((1 * 2) + 3) * 5 = 25, then ((25 * 2) + 3) * 5 = 265.
+                a.fill_(1.0)
+                wp.capture_launch(outer.graph)
+                assert_np_equal(a.numpy(), np.full(n, 25.0, dtype=np.float32))
+
+                wp.capture_launch(outer.graph)
+                assert_np_equal(a.numpy(), np.full(n, 265.0, dtype=np.float32))
+
+                # Inner graph remains independently launchable after being cloned into outer.
+                wp.capture_launch(inner_graph)
+                assert_np_equal(a.numpy(), np.full(n, 268.0, dtype=np.float32))
+
+
+def test_cuda_graph_capture_launch_repeated_and_nested(test, device):
+    """Verify repeated child-graph insertions, multi-level nesting, and empty child graphs."""
+    n = 4
+    with wp.ScopedDevice(device):
+        a = wp.zeros(n, dtype=float)
+        wp.load_module(device=device)
+
+        with wp.ScopedCapture(force_module_load=False) as empty_inner:
+            pass
+
+        with wp.ScopedCapture(force_module_load=False) as inner:
+            wp.launch(add_scalar_kernel, dim=n, inputs=[a, 1.0])
+
+        # Mid graph inserts inner twice around a scale: ((x + 1) * 2) + 1 = 2x + 3.
+        with wp.ScopedCapture(force_module_load=False) as mid:
+            wp.capture_launch(inner.graph)
+            wp.launch(scale_kernel, dim=n, inputs=[a, a, 2.0])
+            wp.capture_launch(inner.graph)
+
+        # Outer graph inserts empty, mid, inner, and mid again.
+        with wp.ScopedCapture(force_module_load=False) as outer:
+            wp.capture_launch(empty_inner.graph)
+            wp.capture_launch(mid.graph)
+            wp.capture_launch(inner.graph)
+            wp.capture_launch(mid.graph)
+
+        # Start x = 2 -> mid: 7 -> inner: 8 -> mid: 19.
+        a.fill_(2.0)
+        wp.capture_launch(outer.graph)
+        assert_np_equal(a.numpy(), np.full(n, 19.0, dtype=np.float32))
+
+        # Second replay: 19 -> mid: 41 -> inner: 42 -> mid: 87.
+        wp.capture_launch(outer.graph)
+        assert_np_equal(a.numpy(), np.full(n, 87.0, dtype=np.float32))
+
+
+def test_cuda_graph_capture_launch_lifetime_and_streams(test, device):
+    """Verify child-graph lifetime independence, module retention, side streams, and internal events."""
+    n = 4
+
+    # Use a child-only module that the outer capture never launches directly, so
+    # outer.graph.module_execs only contains it if capture_launch() propagates it.
+    @wp.kernel(module="unique")
+    def child_only_scale_kernel(x: wp.array[float], factor: float):
+        tid = wp.tid()
+        x[tid] = x[tid] * factor
+
+    with wp.ScopedDevice(device):
+        a = wp.zeros(n, dtype=float)
+        wp.load_module(device=device)
+        wp.load_module(module=child_only_scale_kernel.module, device=device)
+
+        # Inner graph with an external event record/wait, cross-stream sync, and a child-only module
+        # (event nodes are rejected by capture_if/capture_while bodies but allowed in child graphs).
+        main_stream = wp.get_stream(device)
+        ext_event = wp.Event(device)
+        side_stream_inner = wp.Stream(device)
+        with wp.ScopedCapture(stream=main_stream, force_module_load=False) as inner:
+            wp.launch(add_scalar_kernel, dim=n, inputs=[a, 2.0], stream=main_stream)
+            main_stream.record_event(ext_event, external=True)
+            main_stream.wait_event(ext_event, external=True)
+            ev_fork = main_stream.record_event()
+            side_stream_inner.wait_event(ev_fork)
+            wp.launch(child_only_scale_kernel, dim=n, inputs=[a, 3.0], stream=side_stream_inner)
+            ev_join = side_stream_inner.record_event()
+            main_stream.wait_event(ev_join)
+
+        child_only_exec = next(iter(child_only_scale_kernel.module.execs.values()))
+        test.assertIn(child_only_exec, inner.graph.module_execs)
+        child_only_ref = weakref.ref(child_only_exec)
+        del child_only_exec
+
+        # Launch inner on a forked side stream inside outer, and perform a capture-time alloc afterward
+        # to verify the outer capture ID and state remain intact.
+        side_stream_outer = wp.Stream(device)
+        with wp.ScopedCapture(stream=main_stream, force_module_load=False) as outer:
+            wp.launch(add_scalar_kernel, dim=n, inputs=[a, 1.0], stream=main_stream)
+            ev_out_fork = main_stream.record_event()
+            side_stream_outer.wait_event(ev_out_fork)
+            wp.capture_launch(inner.graph, stream=side_stream_outer)
+            ev_out_join = side_stream_outer.record_event()
+            main_stream.wait_event(ev_out_join)
+            tmp = wp.zeros(n, dtype=float)
+            wp.launch(add_scalar_kernel, dim=n, inputs=[tmp, 4.0])
+            wp.launch(accum_kernel, dim=n, inputs=[a, tmp])
+
+        test.assertIn(child_only_ref(), outer.graph.module_execs)
+
+        # Destroy the inner graph and drop the module's exec reference before replaying outer.
+        del inner
+        child_only_scale_kernel.module.execs.clear()
+        gc.collect()
+        test.assertIsNotNone(child_only_ref())
+
+        # Start x = 0 -> +1 = 1 -> inner ((1 + 2) * 3 = 9) -> +4 = 13.
+        a.fill_(0.0)
+        wp.capture_launch(outer.graph)
+        assert_np_equal(a.numpy(), np.full(n, 13.0, dtype=np.float32))
+
+        # Second replay: 13 -> +1 = 14 -> inner ((14 + 2) * 3 = 48) -> +4 = 52.
+        wp.capture_launch(outer.graph)
+        assert_np_equal(a.numpy(), np.full(n, 52.0, dtype=np.float32))
+
+        # Confirm outer was the sole remaining owner of the child-only ModuleExec.
+        del outer
+        gc.collect()
+        test.assertIsNone(child_only_ref())
+
+
+def test_cuda_graph_capture_launch_invalid_child_graph(test, device):
+    """Verify invalid child graphs and cross-device launches raise cleanly without breaking the outer capture."""
+    n = 4
+    with wp.ScopedDevice(device):
+        a = wp.zeros(n, dtype=float)
+        wp.load_module(device=device)
+
+        # Child graph containing a capture-time memory allocation must be rejected cleanly.
+        # Keep tmp alive through the capture so only an allocation node (not a free node) is recorded.
+        with wp.ScopedMempool(device, enable=True):
+            with wp.ScopedCapture(force_module_load=False) as alloc_inner:
+                tmp = wp.zeros(n, dtype=float)
+                wp.launch(add_scalar_kernel, dim=n, inputs=[a, 100.0])
+
+            with wp.ScopedCapture(force_module_load=False) as outer_after_alloc:
+                with (
+                    suppress_native_error_output(),
+                    test.assertRaisesRegex(
+                        RuntimeError, r"Child graph contains an unsupported operation \(memory allocation\)"
+                    ),
+                ):
+                    wp.capture_launch(alloc_inner.graph)
+                wp.launch(add_scalar_kernel, dim=n, inputs=[a, 5.0])
+            del tmp
+
+        a.zero_()
+        wp.capture_launch(outer_after_alloc.graph)
+        assert_np_equal(a.numpy(), np.full(n, 5.0, dtype=np.float32))
+
+        # Child graph containing a conditional node must be rejected cleanly.
+        if wp.is_conditional_graph_supported():
+            cond = wp.ones(1, dtype=wp.int32)
+            with wp.ScopedCapture(force_module_load=False) as cond_inner:
+                wp.capture_if(cond, on_true=lambda: wp.launch(add_scalar_kernel, dim=n, inputs=[a, 100.0]))
+
+            with wp.ScopedCapture(force_module_load=False) as outer_after_cond:
+                with (
+                    suppress_native_error_output(),
+                    test.assertRaisesRegex(
+                        RuntimeError, r"Child graph contains an unsupported operation \(conditional node\)"
+                    ),
+                ):
+                    wp.capture_launch(cond_inner.graph)
+                wp.launch(add_scalar_kernel, dim=n, inputs=[a, 7.0])
+
+            a.zero_()
+            wp.capture_launch(outer_after_cond.graph)
+            assert_np_equal(a.numpy(), np.full(n, 7.0, dtype=np.float32))
+
+        # Launching a CPU graph explicitly on a CUDA stream must fail with a device mismatch error.
+        cpu_arr = wp.zeros(n, dtype=float, device="cpu")
+        with wp.ScopedCapture(device="cpu", force_module_load=False) as cpu_inner:
+            cpu_arr.fill_(1.0)
+        cuda_stream = wp.get_stream(device)
+        with wp.ScopedCapture(stream=cuda_stream, force_module_load=False) as outer_after_cpu:
+            with test.assertRaisesRegex(RuntimeError, r"Cannot launch graph from device cpu on stream from device"):
+                wp.capture_launch(cpu_inner.graph, stream=cuda_stream)
+            wp.launch(add_scalar_kernel, dim=n, inputs=[a, 9.0], stream=cuda_stream)
+
+        a.zero_()
+        wp.capture_launch(outer_after_cpu.graph, stream=cuda_stream)
+        assert_np_equal(a.numpy(), np.full(n, 9.0, dtype=np.float32))
+
+
+def test_cuda_graph_capture_launch_apic_restrictions(test, device):
+    """Verify APIC capture and loaded APIC graph launches raise cleanly during CUDA capture without corrupting it."""
+    n = 4
+    with wp.ScopedDevice(device):
+        a = wp.zeros(n, dtype=float)
+        wp.load_module(device=device)
+
+        with wp.ScopedCapture(force_module_load=False) as inner:
+            wp.launch(add_scalar_kernel, dim=n, inputs=[a, 10.0])
+
+        # Live CUDA graph launched during a CUDA APIC capture (apic=True) must raise and keep capture usable.
+        with wp.ScopedCapture(apic=True, force_module_load=False) as apic_outer:
+            with test.assertRaisesRegex(RuntimeError, r"Cannot launch a CUDA graph during a CUDA APIC capture"):
+                wp.capture_launch(inner.graph)
+            wp.launch(add_scalar_kernel, dim=n, inputs=[a, 2.0])
+
+        a.zero_()
+        wp.capture_launch(apic_outer.graph)
+        assert_np_equal(a.numpy(), np.full(n, 2.0, dtype=np.float32))
+
+        # Loaded APIC graph launched during a CUDA capture must raise and keep the outer capture usable.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "inner_apic")
+            wp.capture_save(apic_outer.graph, path, outputs={"a": a})
+            loaded = wp.capture_load(path, device=device)
+
+            with wp.ScopedCapture(force_module_load=False) as outer_after_loaded:
+                with test.assertRaisesRegex(
+                    RuntimeError, r"Cannot launch a loaded APIC graph during a CUDA graph capture"
+                ):
+                    wp.capture_launch(loaded)
+                wp.launch(add_scalar_kernel, dim=n, inputs=[a, 3.0])
+
+            a.zero_()
+            wp.capture_launch(outer_after_loaded.graph)
+            assert_np_equal(a.numpy(), np.full(n, 3.0, dtype=np.float32))
+
+
 devices = get_test_devices()
 devices_with_cuda_graph_module_load = get_test_devices_with_cuda_graph_module_load()
 devices_with_graph_capture_allocation_and_cuda_graph_module_load = (
@@ -2216,6 +2471,37 @@ _topo_tests = [
 ]
 for _topo_test in _topo_tests:
     add_function_test(TestGraph, _topo_test.__name__, _topo_test, devices=cuda_devices)
+
+add_function_test(
+    TestGraph,
+    "test_cuda_graph_capture_launch_ordering",
+    test_cuda_graph_capture_launch_ordering,
+    devices=get_selected_cuda_test_devices(),
+)
+add_function_test(
+    TestGraph,
+    "test_cuda_graph_capture_launch_repeated_and_nested",
+    test_cuda_graph_capture_launch_repeated_and_nested,
+    devices=get_selected_cuda_test_devices(),
+)
+add_function_test(
+    TestGraph,
+    "test_cuda_graph_capture_launch_lifetime_and_streams",
+    test_cuda_graph_capture_launch_lifetime_and_streams,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestGraph,
+    "test_cuda_graph_capture_launch_invalid_child_graph",
+    test_cuda_graph_capture_launch_invalid_child_graph,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestGraph,
+    "test_cuda_graph_capture_launch_apic_restrictions",
+    test_cuda_graph_capture_launch_apic_restrictions,
+    devices=get_selected_cuda_test_devices(),
+)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

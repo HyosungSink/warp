@@ -4332,6 +4332,142 @@ int wp_cuda_graph_alloc_query(void* alloc_node, void* query_node)
     );
 }
 
+// graph node type names for intelligible error reporting
+static const char* get_graph_node_type_name(CUgraphNodeType type)
+{
+    static const std::unordered_map<CUgraphNodeType, const char*> names {
+        { CU_GRAPH_NODE_TYPE_KERNEL, "kernel launch" },
+        { CU_GRAPH_NODE_TYPE_MEMCPY, "memcpy" },
+        { CU_GRAPH_NODE_TYPE_MEMSET, "memset" },
+        { CU_GRAPH_NODE_TYPE_HOST, "host execution" },
+        { CU_GRAPH_NODE_TYPE_GRAPH, "graph launch" },
+        { CU_GRAPH_NODE_TYPE_EMPTY, "empty node" },
+        { CU_GRAPH_NODE_TYPE_WAIT_EVENT, "event wait" },
+        { CU_GRAPH_NODE_TYPE_EVENT_RECORD, "event record" },
+        { CU_GRAPH_NODE_TYPE_EXT_SEMAS_SIGNAL, "semaphore signal" },
+        { CU_GRAPH_NODE_TYPE_EXT_SEMAS_WAIT, "semaphore wait" },
+        { CU_GRAPH_NODE_TYPE_MEM_ALLOC, "memory allocation" },
+        { CU_GRAPH_NODE_TYPE_MEM_FREE, "memory deallocation" },
+        { CU_GRAPH_NODE_TYPE_BATCH_MEM_OP, "batched mem op" },
+#if CUDA_VERSION >= 12040
+        { CU_GRAPH_NODE_TYPE_CONDITIONAL, "conditional node" },
+#endif
+    };
+
+    auto it = names.find(type);
+    if (it != names.end())
+        return it->second;
+    else
+        return "unknown node";
+}
+
+// check if a graph can be launched as a child graph
+static bool is_valid_child_graph(void* child_graph)
+{
+    // Node types that cudaGraphAddChildGraphNode() rejects because it clones the
+    // child graph. CUDA 12.9+ accepts alloc/free nodes if the child is moved into
+    // the parent instead, but moving consumes the caller's graph. Conditional
+    // nodes are rejected either way.
+    static const std::unordered_set<CUgraphNodeType> disallowed_nodes {
+        CU_GRAPH_NODE_TYPE_MEM_ALLOC,
+        CU_GRAPH_NODE_TYPE_MEM_FREE,
+#if CUDA_VERSION >= 12040
+        CU_GRAPH_NODE_TYPE_CONDITIONAL,
+#endif
+    };
+
+    if (!child_graph) {
+        wp::set_error_string("Child graph is null");
+        return false;
+    }
+
+    size_t num_nodes = 0;
+    if (!check_cuda(cudaGraphGetNodes((cudaGraph_t)child_graph, NULL, &num_nodes)))
+        return false;
+    if (num_nodes == 0)
+        return true;
+    std::vector<cudaGraphNode_t> nodes(num_nodes);
+    if (!check_cuda(cudaGraphGetNodes((cudaGraph_t)child_graph, nodes.data(), &num_nodes)))
+        return false;
+
+    for (size_t i = 0; i < num_nodes; i++) {
+        // note: we use the driver API to get the node type, otherwise some nodes are not recognized correctly
+        CUgraphNodeType node_type;
+        if (!check_cu(cuGraphNodeGetType_f(nodes[i], &node_type)))
+            return false;
+        auto it = disallowed_nodes.find(node_type);
+        if (it != disallowed_nodes.end()) {
+            wp::set_error_string(
+                "Child graph contains an unsupported operation (%s)", get_graph_node_type_name(node_type)
+            );
+            return false;
+        }
+        if (node_type == CU_GRAPH_NODE_TYPE_GRAPH) {
+            cudaGraph_t nested_child = NULL;
+            if (!check_cuda(cudaGraphChildGraphNodeGetGraph(nodes[i], &nested_child)))
+                return false;
+            if (!is_valid_child_graph(nested_child))
+                return false;
+        }
+    }
+
+    return true;
+}
+
+bool wp_cuda_graph_insert_child_graph(void* context, void* stream, void* child_graph)
+{
+    ContextGuard guard(context);
+
+    CUstream cuda_stream = static_cast<CUstream>(stream);
+
+    // Get the current stream capturing graph
+    CUstreamCaptureStatus capture_status = CU_STREAM_CAPTURE_STATUS_NONE;
+    cudaGraph_t cuda_graph = NULL;
+    const cudaGraphNode_t* capture_deps = NULL;
+    size_t dep_count = 0;
+    if (!check_cu(
+            cuStreamGetCaptureInfo_f(cuda_stream, &capture_status, nullptr, &cuda_graph, &capture_deps, &dep_count)
+        ))
+        return false;
+
+    // abort if not capturing
+    if (capture_status == CU_STREAM_CAPTURE_STATUS_INVALIDATED) {
+        wp::set_error_string("Stream capture was invalidated");
+        return false;
+    }
+    if (!cuda_graph || capture_status != CU_STREAM_CAPTURE_STATUS_ACTIVE) {
+        wp::set_error_string("Stream is not capturing");
+        return false;
+    }
+
+    if (cuda_graph == static_cast<cudaGraph_t>(child_graph)) {
+        wp::set_error_string("Cannot launch a graph inside its own capture");
+        return false;
+    }
+
+    if (!is_valid_child_graph(child_graph))
+        return false;
+
+    cudaGraphNode_t body_node = NULL;
+    if (!check_cuda(cudaGraphAddChildGraphNode(
+            &body_node, cuda_graph, capture_deps, dep_count, static_cast<cudaGraph_t>(child_graph)
+        )))
+        return false;
+
+    if (!check_cu(
+            cuStreamUpdateCaptureDependencies_f(cuda_stream, &body_node, 1, CU_STREAM_SET_CAPTURE_DEPENDENCIES)
+        )) {
+        // The child node is already in cuda_graph and CUDA forbids removing nodes during capture.
+        // Invalidate the capture without overwriting the error string so the partially updated graph
+        // cannot be published without a matching frontier update or Python resource retention.
+        cuStreamSynchronize_f(cuda_stream);
+        cudaGetLastError();
+        return false;
+    }
+
+    return true;
+}
+
 // Support for conditional graph nodes available with CUDA 12.4+.
 #if CUDA_VERSION >= 12040
 
@@ -4706,74 +4842,6 @@ bool wp_cuda_graph_insert_if_else(
     return true;
 }
 
-// graph node type names for intelligible error reporting
-static const char* get_graph_node_type_name(CUgraphNodeType type)
-{
-    static const std::unordered_map<CUgraphNodeType, const char*> names {
-        { CU_GRAPH_NODE_TYPE_KERNEL, "kernel launch" },
-        { CU_GRAPH_NODE_TYPE_MEMCPY, "memcpy" },
-        { CU_GRAPH_NODE_TYPE_MEMSET, "memset" },
-        { CU_GRAPH_NODE_TYPE_HOST, "host execution" },
-        { CU_GRAPH_NODE_TYPE_GRAPH, "graph launch" },
-        { CU_GRAPH_NODE_TYPE_EMPTY, "empty node" },
-        { CU_GRAPH_NODE_TYPE_WAIT_EVENT, "event wait" },
-        { CU_GRAPH_NODE_TYPE_EVENT_RECORD, "event record" },
-        { CU_GRAPH_NODE_TYPE_EXT_SEMAS_SIGNAL, "semaphore signal" },
-        { CU_GRAPH_NODE_TYPE_EXT_SEMAS_WAIT, "semaphore wait" },
-        { CU_GRAPH_NODE_TYPE_MEM_ALLOC, "memory allocation" },
-        { CU_GRAPH_NODE_TYPE_MEM_FREE, "memory deallocation" },
-        { CU_GRAPH_NODE_TYPE_BATCH_MEM_OP, "batched mem op" },
-        { CU_GRAPH_NODE_TYPE_CONDITIONAL, "conditional node" },
-    };
-
-    auto it = names.find(type);
-    if (it != names.end())
-        return it->second;
-    else
-        return "unknown node";
-}
-
-// check if a graph can be launched as a child graph
-static bool is_valid_child_graph(void* child_graph)
-{
-    // Node types that cudaGraphAddChildGraphNode() rejects because it clones the
-    // child graph. CUDA 12.9+ accepts alloc/free nodes if the child is moved into
-    // the parent instead, but moving consumes the caller's graph. Conditional
-    // nodes are rejected either way.
-    static const std::unordered_set<CUgraphNodeType> disallowed_nodes {
-        CU_GRAPH_NODE_TYPE_MEM_ALLOC,
-        CU_GRAPH_NODE_TYPE_MEM_FREE,
-        CU_GRAPH_NODE_TYPE_CONDITIONAL,
-    };
-
-    if (!child_graph) {
-        wp::set_error_string("Child graph is null");
-        return false;
-    }
-
-    size_t num_nodes = 0;
-    if (!check_cuda(cudaGraphGetNodes((cudaGraph_t)child_graph, NULL, &num_nodes)))
-        return false;
-    std::vector<cudaGraphNode_t> nodes(num_nodes);
-    if (!check_cuda(cudaGraphGetNodes((cudaGraph_t)child_graph, nodes.data(), &num_nodes)))
-        return false;
-
-    for (size_t i = 0; i < num_nodes; i++) {
-        // note: we use the driver API to get the node type, otherwise some nodes are not recognized correctly
-        CUgraphNodeType node_type;
-        check_cu(cuGraphNodeGetType_f(nodes[i], &node_type));
-        auto it = disallowed_nodes.find(node_type);
-        if (it != disallowed_nodes.end()) {
-            wp::set_error_string(
-                "Child graph contains an unsupported operation (%s)", get_graph_node_type_name(node_type)
-            );
-            return false;
-        }
-    }
-
-    return true;
-}
-
 // check if a graph can be used as a conditional body graph
 // https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html#conditional-node-body-graph-requirements
 bool wp_cuda_graph_check_conditional_body(void* body_graph)
@@ -4836,40 +4904,6 @@ bool wp_cuda_graph_check_conditional_body(void* body_graph)
                 return false;
         }
     }
-
-    return true;
-}
-
-bool wp_cuda_graph_insert_child_graph(void* context, void* stream, void* child_graph)
-{
-    if (!is_valid_child_graph(child_graph))
-        return false;
-
-    ContextGuard guard(context);
-
-    CUstream cuda_stream = static_cast<CUstream>(stream);
-
-    // CUDA's borrowed dependency array expires when the capture is paused.
-    void* cuda_graph = nullptr;
-    std::vector<CUgraphNode> capture_deps;
-    if (!get_capture_dependencies(cuda_stream, capture_deps))
-        return false;
-
-    if (!wp_cuda_graph_pause_capture(context, cuda_stream, &cuda_graph))
-        return false;
-
-    cudaGraphNode_t body_node;
-    if (!check_cuda(cudaGraphAddChildGraphNode(
-            &body_node, static_cast<cudaGraph_t>(cuda_graph), capture_deps.data(), capture_deps.size(),
-            static_cast<cudaGraph_t>(child_graph)
-        )))
-        return false;
-
-    if (!wp_cuda_graph_resume_capture(context, cuda_stream, cuda_graph))
-        return false;
-
-    if (!check_cu(cuStreamUpdateCaptureDependencies_f(cuda_stream, &body_node, 1, cudaStreamSetCaptureDependencies)))
-        return false;
 
     return true;
 }
@@ -5018,12 +5052,6 @@ bool wp_cuda_graph_insert_while(
 }
 
 bool wp_cuda_graph_set_condition(void* context, void* stream, int arch, bool use_ptx, int* condition, uint64_t handle)
-{
-    wp::set_error_string("Warp error: Warp must be built with CUDA Toolkit 12.4+ to enable conditional graph nodes");
-    return false;
-}
-
-bool wp_cuda_graph_insert_child_graph(void* context, void* stream, void* child_graph)
 {
     wp::set_error_string("Warp error: Warp must be built with CUDA Toolkit 12.4+ to enable conditional graph nodes");
     return false;

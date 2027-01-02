@@ -15226,12 +15226,7 @@ def capture_if(
             if isinstance(on_true, Callable):
                 on_true(**kwargs)
             elif isinstance(on_true, Graph):
-                if not runtime.core.wp_cuda_graph_insert_child_graph(
-                    device.context,
-                    stream.cuda_stream,
-                    on_true.graph,
-                ):
-                    raise RuntimeError(runtime.get_error_string())
+                _insert_cuda_child_graph(on_true, device, stream, main_graph)
             else:
                 raise TypeError("on_true must be a Callable or a Graph")
             capture_pause(stream=stream, _suspend_apic_recording=False)
@@ -15254,12 +15249,7 @@ def capture_if(
             if isinstance(on_false, Callable):
                 on_false(**kwargs)
             elif isinstance(on_false, Graph):
-                if not runtime.core.wp_cuda_graph_insert_child_graph(
-                    device.context,
-                    stream.cuda_stream,
-                    on_false.graph,
-                ):
-                    raise RuntimeError(runtime.get_error_string())
+                _insert_cuda_child_graph(on_false, device, stream, main_graph)
             else:
                 raise TypeError("on_false must be a Callable or a Graph")
             capture_pause(stream=stream, _suspend_apic_recording=False)
@@ -15446,12 +15436,7 @@ def capture_while(condition: warp.array[int], while_body: Callable | Graph, stre
         if isinstance(while_body, Callable):
             while_body(**kwargs)
         elif isinstance(while_body, Graph):
-            if not runtime.core.wp_cuda_graph_insert_child_graph(
-                device.context,
-                stream.cuda_stream,
-                while_body.graph,
-            ):
-                raise RuntimeError(runtime.get_error_string())
+            _insert_cuda_child_graph(while_body, device, stream, main_graph)
         else:
             raise TypeError("while_body must be a callable or a graph")
 
@@ -15515,31 +15500,85 @@ def capture_while(condition: warp.array[int], while_body: Callable | Graph, stre
         )
 
 
+def _insert_cuda_child_graph(
+    graph: Graph,
+    device: Device,
+    stream: Stream,
+    capture_graph: Graph | None = None,
+    *,
+    error_prefix: str = "",
+):
+    """Validate, insert, and retain resources for a CUDA child graph on a capturing stream."""
+    if graph.device != device:
+        raise RuntimeError(f"Cannot launch graph from device {graph.device} on stream from device {device}")
+    if graph._native_graph is not None:
+        raise RuntimeError(
+            "Cannot launch a loaded APIC graph during a CUDA graph capture; "
+            "loaded APIC graphs cannot yet be inserted into an active CUDA capture."
+        )
+    if capture_graph is None and graph._deterministic_buffer_refs:
+        raise RuntimeError(
+            "Cannot insert a graph with deterministic scratch buffers into an unregistered external CUDA capture; "
+            "register the capture with capture_begin(external=True) or ScopedCapture(external=True) first."
+        )
+    if not runtime.core.wp_cuda_graph_insert_child_graph(device.context, stream.cuda_stream, graph.graph):
+        raise RuntimeError(f"{error_prefix}{runtime.get_error_string()}")
+    if capture_graph is not None:
+        capture_graph.module_execs.update(graph.module_execs)
+        if graph._deterministic_buffer_refs:
+            existing_refs = {id(ref) for ref in capture_graph._deterministic_buffer_refs}
+            for ref in graph._deterministic_buffer_refs:
+                if id(ref) not in existing_refs:
+                    capture_graph._deterministic_buffer_refs.append(ref)
+                    existing_refs.add(id(ref))
+
+
 def capture_launch(graph: Graph, stream: Stream | None = None):
     """Launch a previously captured graph.
 
-    For CUDA graphs, this launches via ``cudaGraphLaunch()``.
+    For CUDA graphs, this launches via ``cudaGraphLaunch()``. If ``stream`` (or
+    the graph's device current stream when ``stream`` is ``None``) is currently
+    capturing a CUDA graph, ``graph`` is inserted into the active capture as a
+    child graph node via ``cudaGraphAddChildGraphNode()``. The child graph is
+    cloned into the parent graph, so ``graph`` remains independently reusable.
     For CPU graphs, this replays recorded operations in a C++ loop inside Warp.
+
+    When the active CUDA capture is managed by Warp (including external captures
+    registered with ``external=True``), the outer :class:`Graph` retains
+    ``graph``'s compiled modules and deterministic scratch buffers so the outer
+    graph remains valid even if ``graph`` is later destroyed. For unregistered
+    external captures, callers must keep ``graph`` alive for as long as the
+    external graph may be replayed; graphs with deterministic scratch buffers
+    require a Warp-registered capture (``external=True``).
+
+    Graphs containing conditional nodes (:func:`~warp.capture_if`,
+    :func:`~warp.capture_while`) or capture-time allocations/deallocations cannot
+    be inserted as child graphs. Launching into an active CUDA APIC capture
+    (``apic=True``) and launching a loaded APIC graph during a CUDA graph capture
+    are not yet supported.
 
     Args:
         graph: A :class:`Graph` returned by :func:`~warp.capture_end()` or
           :func:`~warp.capture_load()`.
-        stream: A :class:`Stream` to launch the graph on (CUDA only)
+        stream: A :class:`Stream` to launch the graph on (CUDA only).
 
     Raises:
         RuntimeError: If ``graph`` is a CPU graph and a CPU graph capture is
-          recording, or if the launch fails, for example when a CUDA graph is
-          launched on a stream that is being captured.
+          recording, if ``stream`` belongs to a different device than ``graph``,
+          if ``graph`` cannot be inserted as a child graph into the active CUDA
+          capture, or if launching the graph fails.
     """
 
     if graph.device.is_cpu and _get_apic_capture_for_device(graph.device) is not None:
         # Replaying here would re-record the graph through the capture hooks,
         # dropping kernel launches and fixing conditionals at capture time.
-        # CUDA graph launches on a capturing stream fail as well.
         raise RuntimeError(
             "Cannot launch a CPU graph during a CPU graph capture; "
             "launch it outside the capture or issue its operations inside the capture."
         )
+
+    if stream is not None and stream.device != graph.device:
+        raise RuntimeError(f"Cannot launch graph from device {graph.device} on stream from device {stream.device}")
 
     # ---- APIC loaded graph path ----
     if graph._native_graph is not None:
@@ -15555,6 +15594,12 @@ def capture_launch(graph: Graph, stream: Stream | None = None):
         else:
             device = graph.device
             stream = device.stream
+
+        if stream.is_capturing:
+            raise RuntimeError(
+                "Cannot launch a loaded APIC graph during a CUDA graph capture; "
+                "loaded APIC graphs cannot yet be inserted into an active CUDA capture."
+            )
 
         if graph.graph_exec is None:
             graph.graph = ctypes.c_void_p(runtime.core.wp_apic_get_cuda_graph(graph._native_graph))
@@ -15574,12 +15619,27 @@ def capture_launch(graph: Graph, stream: Stream | None = None):
 
     # ---- CUDA graph path ----
     if stream is not None:
-        if stream.device != graph.device:
-            raise RuntimeError(f"Cannot launch graph from device {graph.device} on stream from device {stream.device}")
         device = stream.device
     else:
         device = graph.device
         stream = device.stream
+
+    if stream.is_capturing:
+        capture_graph = None
+        if len(runtime.captures) > 0:
+            capture_id = runtime.core.wp_cuda_stream_get_capture_id(stream.cuda_stream)
+            capture_graph = runtime.captures.get(capture_id)
+
+        if (capture_graph is not None and capture_graph._apic_capture is not None) or _get_apic_capture_for_device(
+            device, stream
+        ) is not None:
+            raise RuntimeError(
+                "Cannot launch a CUDA graph during a CUDA APIC capture (apic=True); "
+                "issue its operations inside the capture instead."
+            )
+
+        _insert_cuda_child_graph(graph, device, stream, capture_graph, error_prefix="Graph launch error: ")
+        return
 
     if graph.graph_exec is None:
         g = ctypes.c_void_p()
