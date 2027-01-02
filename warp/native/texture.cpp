@@ -3,13 +3,24 @@
 
 #include "warp.h"
 
+#include "apic_internal.h"
 #include "error.h"
 #include "texture.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <new>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace {
+std::unordered_set<uint64_t> g_host_textures;
+std::mutex g_host_textures_mutex;
+}  // anonymous namespace
 
 // ============================================================================
 // CPU Host Texture Implementation
@@ -87,15 +98,89 @@ uint64_t wp_texture_create_host(
         }
     }
 
-    return reinterpret_cast<uint64_t>(tex);
+    const uint64_t tex_handle = reinterpret_cast<uint64_t>(tex);
+    {
+        std::lock_guard<std::mutex> lock(g_host_textures_mutex);
+        g_host_textures.insert(tex_handle);
+    }
+
+    return tex_handle;
 }
 
 void wp_texture_destroy_host(uint64_t tex_handle)
 {
+    if (!tex_handle)
+        return;
+
+    {
+        std::lock_guard<std::mutex> lock(g_host_textures_mutex);
+        g_host_textures.erase(tex_handle);
+    }
+
     Texture* tex = (Texture*)tex_handle;
     tex->~Texture();
     wp_free_host(tex);
 }
+
+namespace wp {
+
+bool texture_is_live_host(uint64_t tex_handle)
+{
+    if (!tex_handle)
+        return false;
+    std::lock_guard<std::mutex> lock(g_host_textures_mutex);
+    return g_host_textures.find(tex_handle) != g_host_textures.end();
+}
+
+bool texture_snapshot_host(uint64_t tex_handle, APICTextureRecord& rec_out, std::vector<uint8_t>& data_out)
+{
+    if (!tex_handle)
+        return false;
+
+    std::lock_guard<std::mutex> lock(g_host_textures_mutex);
+    if (g_host_textures.find(tex_handle) == g_host_textures.end())
+        return false;
+
+    const Texture* tex = reinterpret_cast<const Texture*>(tex_handle);
+    const int ndim = (tex->depth > 0) ? 3 : ((tex->height > 0) ? 2 : 1);
+    const int bytes_per_channel = get_texture_bytes_per_channel(tex->dtype);
+    if (bytes_per_channel <= 0 || tex->num_mip_levels < 1 || tex->num_mip_levels > WP_TEXTURE_MAX_MIP_LEVELS)
+        return false;
+
+    uint64_t total_bytes = 0;
+    for (int level = 0; level < tex->num_mip_levels; ++level) {
+        const uint64_t level_bytes = static_cast<uint64_t>(tex->mip_widths_arr[level])
+            * static_cast<uint64_t>(tex->mip_heights_arr[level]) * static_cast<uint64_t>(tex->mip_depths_arr[level])
+            * static_cast<uint64_t>(tex->num_channels) * static_cast<uint64_t>(bytes_per_channel);
+        total_bytes += level_bytes;
+    }
+
+    rec_out = {};
+    rec_out.original_handle = tex_handle;
+    rec_out.data_size = total_bytes;
+    rec_out.width = tex->width;
+    rec_out.height = tex->height;
+    rec_out.depth = tex->depth;
+    rec_out.ndim = static_cast<uint8_t>(ndim);
+    rec_out.num_channels = static_cast<uint8_t>(tex->num_channels);
+    rec_out.dtype = static_cast<uint8_t>(tex->dtype);
+    rec_out.filter_mode = static_cast<uint8_t>(tex->filter_mode);
+    rec_out.mip_filter_mode = static_cast<uint8_t>(tex->mip_filter_mode);
+    rec_out.num_mip_levels = static_cast<uint8_t>(tex->num_mip_levels);
+    rec_out.address_mode_u = static_cast<uint8_t>(tex->address_mode_u);
+    rec_out.address_mode_v = static_cast<uint8_t>(tex->address_mode_v);
+    rec_out.address_mode_w = static_cast<uint8_t>(tex->address_mode_w);
+    rec_out.use_normalized_coords = tex->use_normalized_coords ? 1 : 0;
+    rec_out.surface_access = 0;
+
+    data_out.resize(static_cast<size_t>(total_bytes));
+    if (total_bytes > 0)
+        memcpy(data_out.data(), tex->data, static_cast<size_t>(total_bytes));
+
+    return true;
+}
+
+}  // namespace wp
 
 #if WP_ENABLE_CUDA
 
@@ -104,6 +189,66 @@ void wp_texture_destroy_host(uint64_t tex_handle)
 // ============================================================================
 
 #include "cuda_util.h"
+
+namespace {
+struct DeviceTextureInfo {
+    void* context = nullptr;
+    uint64_t array_handle = 0;
+    APICTextureRecord record = {};
+};
+
+struct PinnedDeviceArray {
+    uint32_t active_snapshots = 0;
+    bool destroy_pending = false;
+    bool is_mipmapped = false;
+};
+
+std::map<std::pair<void*, uint64_t>, DeviceTextureInfo> g_device_textures;
+std::map<std::pair<void*, uint64_t>, PinnedDeviceArray> g_pinned_device_arrays;
+std::mutex g_device_textures_mutex;
+
+void* resolve_texture_cuda_context(void* context)
+{
+    if (context)
+        return context;
+    CUcontext current = nullptr;
+    if (check_cu(cuCtxGetCurrent_f(&current)))
+        return static_cast<void*>(current);
+    return nullptr;
+}
+
+bool cuda_format_to_texture_dtype(CUarray_format format, int32_t& dtype_out)
+{
+    switch (format) {
+    case CU_AD_FORMAT_UNSIGNED_INT8:
+        dtype_out = WP_TEXTURE_DTYPE_UINT8;
+        return true;
+    case CU_AD_FORMAT_UNSIGNED_INT16:
+        dtype_out = WP_TEXTURE_DTYPE_UINT16;
+        return true;
+    case CU_AD_FORMAT_UNSIGNED_INT32:
+        dtype_out = WP_TEXTURE_DTYPE_UINT32;
+        return true;
+    case CU_AD_FORMAT_SIGNED_INT8:
+        dtype_out = WP_TEXTURE_DTYPE_INT8;
+        return true;
+    case CU_AD_FORMAT_SIGNED_INT16:
+        dtype_out = WP_TEXTURE_DTYPE_INT16;
+        return true;
+    case CU_AD_FORMAT_SIGNED_INT32:
+        dtype_out = WP_TEXTURE_DTYPE_INT32;
+        return true;
+    case CU_AD_FORMAT_HALF:
+        dtype_out = WP_TEXTURE_DTYPE_FLOAT16;
+        return true;
+    case CU_AD_FORMAT_FLOAT:
+        dtype_out = WP_TEXTURE_DTYPE_FLOAT32;
+        return true;
+    default:
+        return false;
+    }
+}
+}  // anonymous namespace
 
 // Helper function to get CUDA array format from dtype
 static CUarray_format get_cuda_format(int dtype)
@@ -210,6 +355,22 @@ uint64_t wp_texture_create_device(
 
 void wp_texture_destroy_device(void* context, uint64_t array_handle, bool is_mipmapped)
 {
+    if (array_handle != 0) {
+        void* resolved_context = resolve_texture_cuda_context(context);
+        std::lock_guard<std::mutex> lock(g_device_textures_mutex);
+        for (auto it = g_device_textures.begin(); it != g_device_textures.end();) {
+            if (it->first.first == resolved_context && it->second.array_handle == array_handle)
+                it = g_device_textures.erase(it);
+            else
+                ++it;
+        }
+        auto pin_it = g_pinned_device_arrays.find({ resolved_context, array_handle });
+        if (pin_it != g_pinned_device_arrays.end() && pin_it->second.active_snapshots > 0) {
+            pin_it->second.destroy_pending = true;
+            pin_it->second.is_mipmapped = is_mipmapped;
+            return;
+        }
+    }
     release_or_defer(is_mipmapped ? ReleaseKind::MipmappedArray : ReleaseKind::Array, context, array_handle);
 }
 
@@ -302,32 +463,7 @@ bool wp_texture_descriptor_from_cuda_array(void* context, uint64_t array_handle,
     if (!check_cu(cuArray3DGetDescriptor_f(&desc, cuda_array)))
         return false;
 
-    switch (desc.Format) {
-    case CU_AD_FORMAT_UNSIGNED_INT8:
-        desc_out->dtype = WP_TEXTURE_DTYPE_UINT8;
-        break;
-    case CU_AD_FORMAT_UNSIGNED_INT16:
-        desc_out->dtype = WP_TEXTURE_DTYPE_UINT16;
-        break;
-    case CU_AD_FORMAT_UNSIGNED_INT32:
-        desc_out->dtype = WP_TEXTURE_DTYPE_UINT32;
-        break;
-    case CU_AD_FORMAT_SIGNED_INT8:
-        desc_out->dtype = WP_TEXTURE_DTYPE_INT8;
-        break;
-    case CU_AD_FORMAT_SIGNED_INT16:
-        desc_out->dtype = WP_TEXTURE_DTYPE_INT16;
-        break;
-    case CU_AD_FORMAT_SIGNED_INT32:
-        desc_out->dtype = WP_TEXTURE_DTYPE_INT32;
-        break;
-    case CU_AD_FORMAT_HALF:
-        desc_out->dtype = WP_TEXTURE_DTYPE_FLOAT16;
-        break;
-    case CU_AD_FORMAT_FLOAT:
-        desc_out->dtype = WP_TEXTURE_DTYPE_FLOAT32;
-        break;
-    default:
+    if (!cuda_format_to_texture_dtype(desc.Format, desc_out->dtype)) {
         wp::set_error_string("Warp error: Unsupported texture format");
         return false;
     }
@@ -415,15 +551,186 @@ uint64_t wp_texture_object_create_device(
     tex_desc.maxMipmapLevelClamp = (num_mip_levels > 1) ? (float)(num_mip_levels - 1) : 0.0f;
 
     CUtexObject tex_object = 0;
-    check_cu(cuTexObjectCreate_f(&tex_object, &res_desc, &tex_desc, nullptr));
+    if (!check_cu(cuTexObjectCreate_f(&tex_object, &res_desc, &tex_desc, nullptr)))
+        return 0;
+
+    if (tex_object != 0) {
+        CUarray base_array = nullptr;
+        bool have_base = false;
+        if (num_mip_levels > 1) {
+            have_base = check_cu(
+                cuMipmappedArrayGetLevel_f(&base_array, reinterpret_cast<CUmipmappedArray>(array_handle), 0)
+            );
+        } else {
+            base_array = reinterpret_cast<CUarray>(array_handle);
+            have_base = true;
+        }
+        CUDA_ARRAY3D_DESCRIPTOR arr_desc = {};
+        int32_t dtype_code = 0;
+        if (have_base && base_array && check_cu(cuArray3DGetDescriptor_f(&arr_desc, base_array))
+            && cuda_format_to_texture_dtype(arr_desc.Format, dtype_code)) {
+            void* resolved_context = resolve_texture_cuda_context(context);
+            DeviceTextureInfo info = {};
+            info.context = resolved_context;
+            info.array_handle = array_handle;
+            info.record.original_handle = tex_object;
+            info.record.width = static_cast<int32_t>(arr_desc.Width);
+            info.record.height = ndim > 1 ? static_cast<int32_t>(arr_desc.Height) : 0;
+            info.record.depth = ndim > 2 ? static_cast<int32_t>(arr_desc.Depth) : 0;
+            info.record.ndim = static_cast<uint8_t>(ndim);
+            info.record.num_channels = static_cast<uint8_t>(arr_desc.NumChannels);
+            info.record.dtype = static_cast<uint8_t>(dtype_code);
+            info.record.filter_mode = static_cast<uint8_t>(filter_mode);
+            info.record.mip_filter_mode = static_cast<uint8_t>(mip_filter_mode);
+            info.record.num_mip_levels = static_cast<uint8_t>(num_mip_levels);
+            info.record.address_mode_u = static_cast<uint8_t>(address_modes[0]);
+            info.record.address_mode_v = static_cast<uint8_t>(ndim > 1 ? address_modes[1] : WP_TEXTURE_ADDRESS_CLAMP);
+            info.record.address_mode_w = static_cast<uint8_t>(ndim > 2 ? address_modes[2] : WP_TEXTURE_ADDRESS_CLAMP);
+            info.record.use_normalized_coords = use_normalized_coords ? 1 : 0;
+            info.record.surface_access = (arr_desc.Flags & CUDA_ARRAY3D_SURFACE_LDST) != 0 ? 1 : 0;
+
+            std::lock_guard<std::mutex> lock(g_device_textures_mutex);
+            g_device_textures[{ resolved_context, tex_object }] = info;
+        }
+    }
 
     return tex_object;
 }
 
 void wp_texture_object_destroy_device(void* context, uint64_t tex_handle)
 {
+    if (tex_handle != 0) {
+        void* resolved_context = resolve_texture_cuda_context(context);
+        std::lock_guard<std::mutex> lock(g_device_textures_mutex);
+        g_device_textures.erase({ resolved_context, tex_handle });
+    }
     release_or_defer(ReleaseKind::TextureObject, context, tex_handle);
 }
+
+namespace wp {
+
+bool texture_is_live_device(void* context, uint64_t tex_handle)
+{
+    if (!tex_handle)
+        return false;
+    void* resolved_context = resolve_texture_cuda_context(context);
+    std::lock_guard<std::mutex> lock(g_device_textures_mutex);
+    return g_device_textures.find({ resolved_context, tex_handle }) != g_device_textures.end();
+}
+
+bool texture_snapshot_device(
+    void* context, uint64_t tex_handle, APICTextureRecord& rec_out, std::vector<uint8_t>& data_out
+)
+{
+    if (!tex_handle)
+        return false;
+
+    void* resolved_context = resolve_texture_cuda_context(context);
+    DeviceTextureInfo info = {};
+    {
+        std::lock_guard<std::mutex> lock(g_device_textures_mutex);
+        auto it = g_device_textures.find({ resolved_context, tex_handle });
+        if (it == g_device_textures.end()) {
+            wp::set_error_string(
+                "Warp APIC error: invalid, expired, or wrong-device CUDA texture handle 0x%llx",
+                static_cast<unsigned long long>(tex_handle)
+            );
+            return false;
+        }
+        info = it->second;
+        g_pinned_device_arrays[{ resolved_context, info.array_handle }].active_snapshots++;
+    }
+
+    // Keep the backing CUDA array alive until all mip-level copies complete,
+    // without holding g_device_textures_mutex across CUDA API calls.
+    struct DeviceArrayPinGuard {
+        void* ctx;
+        uint64_t arr_handle;
+        ~DeviceArrayPinGuard()
+        {
+            bool should_destroy = false;
+            bool mipmapped = false;
+            {
+                std::lock_guard<std::mutex> lock(g_device_textures_mutex);
+                auto it = g_pinned_device_arrays.find({ ctx, arr_handle });
+                if (it != g_pinned_device_arrays.end()) {
+                    if (it->second.active_snapshots > 0)
+                        it->second.active_snapshots--;
+                    if (it->second.active_snapshots == 0) {
+                        should_destroy = it->second.destroy_pending;
+                        mipmapped = it->second.is_mipmapped;
+                        g_pinned_device_arrays.erase(it);
+                    }
+                }
+            }
+            if (should_destroy) {
+                release_or_defer(mipmapped ? ReleaseKind::MipmappedArray : ReleaseKind::Array, ctx, arr_handle);
+            }
+        }
+    } pin_guard { resolved_context, info.array_handle };
+
+    int32_t mip_widths[APIC_TEXTURE_MAX_MIP_LEVELS] = {};
+    int32_t mip_heights[APIC_TEXTURE_MAX_MIP_LEVELS] = {};
+    int32_t mip_depths[APIC_TEXTURE_MAX_MIP_LEVELS] = {};
+    uint64_t total_bytes = 0;
+    if (!apic_compute_texture_data_size(info.record, mip_widths, mip_heights, mip_depths, total_bytes))
+        return false;
+    info.record.data_size = total_bytes;
+
+    ContextGuard guard(resolved_context);
+    if (!wp_cuda_context_synchronize(resolved_context)) {
+        wp::set_error_string("Warp APIC error: failed to synchronize CUDA context before snapshotting texture");
+        return false;
+    }
+
+    std::vector<uint8_t> buf(static_cast<size_t>(total_bytes));
+    const int bytes_per_channel = wp::get_texture_bytes_per_channel(info.record.dtype);
+    size_t offset = 0;
+    for (int level = 0; level < info.record.num_mip_levels; ++level) {
+        CUarray level_array = nullptr;
+        if (info.record.num_mip_levels > 1) {
+            if (!check_cu(cuMipmappedArrayGetLevel_f(
+                    &level_array, reinterpret_cast<CUmipmappedArray>(info.array_handle), static_cast<unsigned>(level)
+                ))) {
+                wp::set_error_string("Warp APIC error: failed to query CUDA mipmap level %d for texture", level);
+                return false;
+            }
+        } else {
+            level_array = reinterpret_cast<CUarray>(info.array_handle);
+        }
+
+        const size_t width_bytes
+            = static_cast<size_t>(mip_widths[level]) * info.record.num_channels * bytes_per_channel;
+        const size_t level_bytes
+            = width_bytes * static_cast<size_t>(mip_heights[level]) * static_cast<size_t>(mip_depths[level]);
+
+        CUDA_MEMCPY3D copy_params = {};
+        copy_params.WidthInBytes = width_bytes;
+        copy_params.Height = static_cast<size_t>(mip_heights[level]);
+        copy_params.Depth = static_cast<size_t>(mip_depths[level]);
+        copy_params.srcMemoryType = CU_MEMORYTYPE_ARRAY;
+        copy_params.srcArray = level_array;
+        copy_params.dstMemoryType = CU_MEMORYTYPE_HOST;
+        copy_params.dstHost = buf.data() + offset;
+        copy_params.dstPitch = width_bytes;
+        copy_params.dstHeight = static_cast<size_t>(mip_heights[level]);
+
+        if (!check_cu(cuMemcpy3D_f(&copy_params))) {
+            wp::set_error_string(
+                "Warp APIC error: device-to-host copy failed for texture handle 0x%llx mip level %d",
+                static_cast<unsigned long long>(tex_handle), level
+            );
+            return false;
+        }
+        offset += level_bytes;
+    }
+
+    rec_out = info.record;
+    data_out = std::move(buf);
+    return true;
+}
+
+}  // namespace wp
 
 uint64_t wp_surface_object_create_device(void* context, uint64_t array_handle)
 {

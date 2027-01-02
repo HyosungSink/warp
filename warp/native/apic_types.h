@@ -10,10 +10,10 @@
 // APIC Format Constants
 // =============================================================================
 
-#define APIC_FORMAT_VERSION 21
+#define APIC_FORMAT_VERSION 22
 // The loader also requires the producing Warp version, so require recapture
 // rather than decode older layouts.
-#define APIC_MIN_SUPPORTED_FORMAT_VERSION 21
+#define APIC_MIN_SUPPORTED_FORMAT_VERSION 22
 #define APIC_UNSIGNED_LAUNCH_BOUNDS_VERSION 16
 #define APIC_MAGIC "WRP1"
 #define APIC_MAGIC_VALUE 0x31505257  // "WRP1" as little-endian uint32
@@ -92,6 +92,7 @@ enum APICRelocKind : uint8_t {
     APIC_RELOC_DATA_PTR = 1,  // Region pointer: write resolve_ptr(region_id, region_offset).
     APIC_RELOC_HANDLE = 2,  // wp.handle / mesh id: write handle_ptr_remap[region_offset].
     APIC_RELOC_NULL = 3,  // Explicit zero (null array data/grad, absent indexedarray dim).
+    APIC_RELOC_TEXTURE = 4,  // Texture handle: write texture_ptr_remap[region_offset].
 };
 
 enum APICCudaBinaryKind : uint8_t {
@@ -147,6 +148,7 @@ enum APICSectionType : uint32_t {
     APIC_SECTION_METADATA = 0x01,
     APIC_SECTION_MEMORY = 0x02,
     APIC_SECTION_OPERATIONS = 0x03,
+    APIC_SECTION_TEXTURES = 0x04,
 };
 
 struct APICSectionEntry {
@@ -190,6 +192,31 @@ struct APICMeshRecord {
     uint32_t _reserved;
 };  // 40 bytes
 static_assert(sizeof(APICMeshRecord) == 40, "APICMeshRecord must remain 40 bytes");
+
+// =============================================================================
+// Texture Serialization Records
+// =============================================================================
+
+struct APICTextureRecord {
+    uint64_t original_handle;  // Original Texture* (CPU) or CUtexObject (CUDA)
+    uint64_t data_size;  // Total byte size of tightly packed mip levels 0..num_mip_levels-1
+    int32_t width;  // Base-level width (> 0)
+    int32_t height;  // Base-level height (> 0 for ndim >= 2; 0 for 1D)
+    int32_t depth;  // Base-level depth (> 0 for ndim == 3; 0 for 1D/2D)
+    uint8_t ndim;  // 1, 2, or 3
+    uint8_t num_channels;  // 1, 2, or 4
+    uint8_t dtype;  // WP_TEXTURE_DTYPE_* (0..7)
+    uint8_t filter_mode;  // WP_TEXTURE_FILTER_* (0..1)
+    uint8_t mip_filter_mode;  // WP_TEXTURE_FILTER_* (0..1)
+    uint8_t num_mip_levels;  // 1..WP_TEXTURE_MAX_MIP_LEVELS
+    uint8_t address_mode_u;  // WP_TEXTURE_ADDRESS_* (0..3)
+    uint8_t address_mode_v;  // WP_TEXTURE_ADDRESS_* (0..3)
+    uint8_t address_mode_w;  // WP_TEXTURE_ADDRESS_* (0..3)
+    uint8_t use_normalized_coords;  // 0 or 1
+    uint8_t surface_access;  // 0 or 1 (CUDA CUDA_ARRAY3D_SURFACE_LDST flag)
+    uint8_t _reserved[9];  // Reserved, must be 0
+};  // 48 bytes
+static_assert(sizeof(APICTextureRecord) == 48, "APICTextureRecord must remain 48 bytes");
 
 // =============================================================================
 // Operation Records
@@ -295,12 +322,15 @@ struct APICLaunchParamRecord {
 //   - HANDLE:   handle_ptr_remap[region_offset]  (region_offset carries the
 //               original captured handle id; region_id is unused / -1).
 //   - NULL:     literal zero (e.g. null array.data, absent indexedarray dim).
+//   - TEXTURE:  texture_ptr_remap[region_offset] (region_offset carries the
+//               original captured texture handle; region_id is unused / -1).
 struct APICLaunchPtrLocation {
     uint32_t value_byte_offset;  // Offset within the value blob.
-    int32_t region_id;  // For DATA_PTR; -1 for HANDLE / NULL.
+    int32_t region_id;  // For DATA_PTR; -1 for HANDLE / NULL / TEXTURE.
     uint64_t region_offset;  // DATA_PTR: byte offset within region.
                              // HANDLE:   original captured handle id (uint64).
                              // NULL:     unused.
+                             // TEXTURE:  original captured texture handle (uint64).
     uint8_t kind;  // APICRelocKind
     uint8_t _pad[7];  // Reserved, must be 0.
 };  // 24 bytes

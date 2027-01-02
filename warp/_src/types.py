@@ -5016,11 +5016,15 @@ class array(Array[DType, NDim]):
         # graph's pause/resume, including after a conditional body finishes.
         _apic = warp._src.context._get_apic_capture_for_device(device)
         self._apic_capture_origin = None
-        if _apic is not None and device.is_cuda:
-            with device.context_guard:
-                capture_id = warp._src.context.runtime.core.wp_cuda_stream_get_capture_id(device.stream.cuda_stream)
-            if capture_id == _apic._cuda_capture_id:
-                self._apic_capture_origin = _apic.apic_state
+        self._apic_cpu_capture_alloc = None
+        if _apic is not None:
+            if device.is_cuda:
+                with device.context_guard:
+                    capture_id = warp._src.context.runtime.core.wp_cuda_stream_get_capture_id(device.stream.cuda_stream)
+                if capture_id == _apic._cuda_capture_id:
+                    self._apic_capture_origin = _apic.apic_state
+            elif device.is_cpu:
+                self._apic_cpu_capture_alloc = _apic.apic_state
 
     def _init_annotation(self, dtype, ndim):
         self.dtype = dtype

@@ -54,6 +54,7 @@ APIC_TYPE_FLOAT64 = 6
 APIC_RELOC_DATA_PTR = 1  # Region pointer: write resolve_ptr(region_id, region_offset)
 APIC_RELOC_HANDLE = 2  # wp.handle / mesh id: write handle_ptr_remap[region_offset]
 APIC_RELOC_NULL = 3  # Explicit zero (null array data/grad, absent indexedarray dim)
+APIC_RELOC_TEXTURE = 4  # Texture handle: write texture_ptr_remap[region_offset]
 
 
 # CUDA artifact metadata (must match apic_types.h).
@@ -124,6 +125,9 @@ class APICLaunchPtrLocation(ctypes.Structure):
       carries the original captured handle id; ``region_id`` is unused / -1).
     - ``APIC_RELOC_NULL``: literal zero (null array.data, absent
       indexedarray dim).
+    - ``APIC_RELOC_TEXTURE``: ``texture_ptr_remap[region_offset]``
+      (``region_offset`` carries the original captured texture handle;
+      ``region_id`` is unused / -1).
     """
 
     _pack_ = 1
