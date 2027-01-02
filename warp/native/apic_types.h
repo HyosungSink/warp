@@ -10,10 +10,10 @@
 // APIC Format Constants
 // =============================================================================
 
-#define APIC_FORMAT_VERSION 21
+#define APIC_FORMAT_VERSION 22
 // The loader also requires the producing Warp version, so require recapture
 // rather than decode older layouts.
-#define APIC_MIN_SUPPORTED_FORMAT_VERSION 21
+#define APIC_MIN_SUPPORTED_FORMAT_VERSION 22
 #define APIC_UNSIGNED_LAUNCH_BOUNDS_VERSION 16
 #define APIC_MAGIC "WRP1"
 #define APIC_MAGIC_VALUE 0x31505257  // "WRP1" as little-endian uint32
@@ -345,9 +345,11 @@ struct APICMemtileRecord {
     uint32_t srcsize;  // bytes per element
     uint64_t offset;
     uint64_t count;  // number of elements
-    // followed by srcsize bytes of inline value data
-};  // 32 bytes fixed
-static_assert(sizeof(APICMemtileRecord) == 32, "APICMemtileRecord must remain 32 bytes");
+    uint32_t num_relocs;  // number of trailing APICLaunchPtrLocation entries
+    uint32_t _pad;  // reserved, must be 0
+    // followed by srcsize bytes of inline value data, then num_relocs APICLaunchPtrLocation entries
+};  // 40 bytes fixed
+static_assert(sizeof(APICMemtileRecord) == 40, "APICMemtileRecord must remain 40 bytes");
 
 // Strided or indexed array fill (variable: trailing inline value blob of value_size bytes).
 // Records a wp_array_fill_host / wp_array_fill_device call on a non-contiguous

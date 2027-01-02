@@ -56,6 +56,7 @@ from warp.tests.unittest_utils import (
     get_test_devices_with_cuda_graph_module_load,
     get_test_devices_with_graph_capture_allocation,
     get_test_devices_with_graph_capture_allocation_and_cuda_graph_module_load,
+    run_python_subprocess,
     suppress_native_error_output,
 )
 
@@ -827,8 +828,8 @@ class TestApic(unittest.TestCase):
             skip_string("Invalid APIC metadata header", "producer version")
             counts = _APIC_METADATA_HEADER_TAIL.unpack_from(wrp_data, offset)[1:]
             offset += _APIC_METADATA_HEADER_TAIL.size
-            module_count, kernel_count, binding_count, mesh_count, location_count = counts
-            self.assertEqual((mesh_count, location_count), (0, 0))
+            module_count, kernel_count, binding_count, mesh_count, location_count, data_reloc_count = counts
+            self.assertEqual((mesh_count, location_count, data_reloc_count), (0, 0, 0))
 
             # Record kind, count, and fields in the order the metadata writer in
             # warp/native/apic.cpp emits them: a name per string, and a struct per
@@ -1450,7 +1451,7 @@ def _mock_apic_cuda_export_graph(modules):
 _APIC_SECTION_METADATA = 1
 _APIC_SECTION_MEMORY = 2
 _APIC_SECTION_OPERATIONS = 3
-_APIC_FORMAT_VERSION = 21
+_APIC_FORMAT_VERSION = 22
 
 # These layouts mirror the packed structs in warp/native/apic_types.h. "<"
 # selects little-endian standard sizes without implicit alignment; "4s", "i",
@@ -1471,8 +1472,8 @@ _APIC_OP_HEADER = struct.Struct("<II")
 _APIC_COND_RECORD = struct.Struct("<IIiIQIIII")
 
 # APICMemtileRecord: operation type/size, destination region, inline value size,
-# destination offset, and repetition count.
-_APIC_MEMTILE_RECORD = struct.Struct("<IIiIQQ")
+# destination offset, repetition count, relocation count, and reserved padding.
+_APIC_MEMTILE_RECORD = struct.Struct("<IIiIQQII")
 _APIC_OP_MEMTILE = 10
 
 # APICArrayFillRecord: operation type/size, data region, inline value size, data offset,
@@ -1488,8 +1489,8 @@ _APIC_LAUNCH_NDIM_OFFSET = _APIC_LAUNCH_SHAPE_OFFSET + 4 * _APIC_UINT32.size
 _APIC_INT32 = struct.Struct("<i")  # One serialized int32_t.
 
 # Metadata header fields after the format version and producer string: target
-# arch, then the module, kernel, binding, mesh, and pointer-location record counts.
-_APIC_METADATA_HEADER_TAIL = struct.Struct("<6I")
+# arch, then the module, kernel, binding, mesh, pointer-location, and data-relocation counts.
+_APIC_METADATA_HEADER_TAIL = struct.Struct("<7I")
 
 # Fixed-size fields that end a metadata module record: binary kind, fallback
 # reason, and the 16-byte APICCudaCompileRecipe.
@@ -1981,8 +1982,8 @@ def test_capture_load_rejects_out_of_bounds_sections(test, device):
     def truncate_metadata(path, *, binding):
         metadata = _read_apic_section(path, _APIC_SECTION_METADATA)
         producer_size = _APIC_UINT32.unpack_from(metadata, _APIC_UINT32.size)[0]
-        # Version, producer string length, architecture, and five record counts.
-        header_size = 8 * _APIC_UINT32.size + producer_size
+        # Version, producer string length, architecture, and six record counts.
+        header_size = 2 * _APIC_UINT32.size + _APIC_METADATA_HEADER_TAIL.size + producer_size
         size = header_size + 2 if binding else header_size - 1
         _replace_apic_section(path, _APIC_SECTION_METADATA, metadata[:size])
 
@@ -2048,8 +2049,10 @@ def test_capture_load_rejects_out_of_bounds_sections(test, device):
         with open(path, "rb") as wrp_file:
             wrp_data = wrp_file.read()
         counts = _APIC_METADATA_HEADER_TAIL.unpack_from(wrp_data, metadata_header_tail_offset(wrp_data))[1:]
-        test.assertEqual(counts, (0, 0, 1, 0, 0))
-        for record_index, kind in enumerate(("module", "kernel", "binding", "mesh", "pointer-location")):
+        test.assertEqual(counts, (0, 0, 1, 0, 0, 0))
+        for record_index, kind in enumerate(
+            ("module", "kernel", "binding", "mesh", "pointer-location", "data-relocation")
+        ):
             cases[f"{kind} count"] = (
                 partial(patch_record_count, record_index=record_index, count=counts[record_index] + 1),
                 rf"Invalid APIC {kind} record {counts[record_index]}\b",
@@ -8934,6 +8937,489 @@ add_function_test(
     devices=get_cuda_test_devices(),
 )
 
+
+# ---------------------------------------------------------------------------
+# Struct arrays with embedded wp.array / wp.indexedarray fields
+# ---------------------------------------------------------------------------
+
+_WRP_DATA_RELOCATION = struct.Struct("<IQIQ")  # region_id, offset, target_region_id, target_offset
+_WRP_LAUNCH_PTR_LOC = struct.Struct("<IiQB7x")  # value_byte_offset, region_id, region_offset, kind, pad
+
+_STRUCT_ARRAY_REPLAY_SCRIPT = textwrap.dedent(
+    """
+    import json
+    import sys
+
+    import numpy as np
+
+    import warp as wp
+
+    graph_path, device, outputs_json, inputs_json, launches, out_dir = sys.argv[1:7]
+    graph = wp.capture_load(graph_path, device=device)
+
+    for name, npy_path in json.loads(inputs_json).items():
+        arr_np = np.load(npy_path)
+        arr = wp.array(arr_np, device=device)
+        graph.set_param(name, arr)
+
+    for _ in range(int(launches)):
+        wp.capture_launch(graph)
+    wp.synchronize_device(device)
+
+    for name, spec in json.loads(outputs_json).items():
+        out = wp.zeros(tuple(spec["shape"]), dtype=getattr(wp, spec["dtype"]), device=device)
+        graph.get_param(name, out)
+        np.save(spec["path"], out.numpy())
+    """
+)
+
+
+def _replay_struct_graph_in_subprocess(test, device, graph_path, outputs, *, inputs=None, launches=1):
+    """Load and launch a saved graph in a fresh subprocess with no original arrays alive."""
+    import json  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        inputs_spec = {}
+        if inputs:
+            for name, arr_np in inputs.items():
+                in_path = os.path.join(tmpdir, f"in_{name}.npy")
+                np.save(in_path, arr_np)
+                inputs_spec[name] = in_path
+
+        outputs_spec = {}
+        for name, (shape, dtype_name) in outputs.items():
+            outputs_spec[name] = {
+                "shape": list(shape),
+                "dtype": dtype_name,
+                "path": os.path.join(tmpdir, f"out_{name}.npy"),
+            }
+
+        result = run_python_subprocess(
+            _STRUCT_ARRAY_REPLAY_SCRIPT,
+            graph_path,
+            str(device),
+            json.dumps(outputs_spec),
+            json.dumps(inputs_spec),
+            str(launches),
+            tmpdir,
+            hide_gpu=device.is_cpu,
+            timeout=60,
+        )
+        test.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return {name: np.load(spec["path"]) for name, spec in outputs_spec.items()}
+
+
+@wp.struct
+class _ArrayFieldEntry:
+    values: wp.array[float]
+
+
+@wp.struct
+class _MultiArrayFieldEntry:
+    scale: float
+    primary: wp.array[float]
+    secondary: wp.array[float]
+
+
+@wp.struct
+class _NestedLeafEntry:
+    values: wp.array[float]
+    mesh: wp.handle
+
+
+@wp.struct
+class _NestedParentEntry:
+    embedded: _NestedLeafEntry
+    children: wp.array[_NestedLeafEntry]
+    indexed: wp.indexedarray[float]
+
+
+@wp.kernel
+def _read_first_struct_array_kernel(entries: wp.array[_ArrayFieldEntry], out: wp.array[float]):
+    out[0] = entries[0].values[0]
+
+
+@wp.kernel
+def _accumulate_multi_array_struct_kernel(entries: wp.array[_MultiArrayFieldEntry], out: wp.array[float]):
+    tid = wp.tid()
+    entry = entries[tid]
+    acc = float(0.0)
+    if entry.primary.shape[0] > 0:
+        entry.primary[0] = entry.primary[0] + entry.scale
+        acc = acc + entry.primary[0]
+    if entry.secondary.shape[0] > 0:
+        acc = acc + entry.secondary[0]
+    out[tid] = acc
+
+
+@wp.kernel
+def _read_nested_and_indexed_struct_kernel(entries: wp.array[_NestedParentEntry], out: wp.array[float]):
+    e = entries[0]
+    out[0] = e.embedded.values[0]
+    out[1] = e.children[0].values[0]
+    out[2] = e.children[1].values[1]
+    out[3] = e.indexed[0] + e.indexed[1]
+    q = wp.mesh_query_point_no_sign(e.children[0].mesh, wp.vec3(0.2, 0.2, 2.0), 100.0)
+    cp = wp.mesh_eval_position(e.children[0].mesh, q.face, q.u, q.v)
+    out[4] = wp.length(cp - wp.vec3(0.2, 0.2, 2.0))
+
+
+@wp.kernel
+def _scale_struct_array_field_kernel(entries: wp.array[_ArrayFieldEntry], out: wp.array[float]):
+    out[0] = entries[0].values[0] * 3.0
+
+
+@wp.kernel
+def _overwrite_array_field_struct_kernel(
+    src: wp.array[float], entries: wp.array[_ArrayFieldEntry], out: wp.array[float]
+):
+    tid = wp.tid()
+    entry = _ArrayFieldEntry()
+    entry.values = src
+    entries[tid] = entry
+    out[tid] = entries[tid].values[0]
+
+
+def test_save_load_struct_array_field_cross_process(test, device):
+    """Relocate wp.array fields inside struct arrays across processes for init and fill_() captures."""
+    wp.load_module(device=device)
+
+    for mode, launch_before_save in (("init", True), ("init", False), ("fill", True), ("fill", False)):
+        with test.subTest(mode=mode, launch_before_save=launch_before_save):
+            value = _ArrayFieldEntry()
+            value.values = wp.array([5.0], dtype=float, device=device)
+            out = wp.zeros(1, dtype=float, device=device)
+
+            if mode == "init":
+                entries = wp.array([value], dtype=_ArrayFieldEntry, device=device)
+                with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
+                    wp.launch(_read_first_struct_array_kernel, dim=1, inputs=[entries, out], device=device)
+            else:
+                entries = wp.zeros(1, dtype=_ArrayFieldEntry, device=device)
+                with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
+                    entries.fill_(value)
+                    wp.launch(_read_first_struct_array_kernel, dim=1, inputs=[entries, out], device=device)
+
+            if launch_before_save:
+                wp.capture_launch(capture.graph)
+                wp.synchronize_device(device)
+                np.testing.assert_allclose(out.numpy(), [5.0], atol=1.0e-6)
+                out.zero_()
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                graph_path = os.path.join(tmpdir, f"struct_array_{mode}.wrp")
+                wp.capture_save(capture.graph, graph_path, outputs={"out": out})
+                loaded_outputs = _replay_struct_graph_in_subprocess(
+                    test, device, graph_path, {"out": ((1,), "float32")}
+                )
+                np.testing.assert_allclose(loaded_outputs["out"], [5.0], atol=1.0e-6)
+
+
+def test_save_load_struct_array_multiple_fields_read_write_and_views(test, device):
+    """Preserve aliasing, slice offsets, strided views, null fields, and repeated writes in struct arrays."""
+    wp.load_module(device=device)
+
+    base = wp.array([10.0, 20.0, 30.0, 40.0], dtype=float, device=device)
+    extra = wp.array([100.0], dtype=float, device=device)
+
+    e0 = _MultiArrayFieldEntry()
+    e0.scale = 1.0
+    e0.primary = base[1:3]  # [20.0, 30.0]
+    e0.secondary = extra  # [100.0]
+
+    e1 = _MultiArrayFieldEntry()
+    e1.scale = 2.0
+    e1.primary = base[2:4]  # overlaps base[2]
+    # Leave e1.secondary unset (null array).
+
+    filler = _MultiArrayFieldEntry()
+    entries_backing = wp.array([e0, filler, e1, filler], dtype=_MultiArrayFieldEntry, device=device)
+    strided_entries = entries_backing[::2]
+    out = wp.zeros(2, dtype=float, device=device)
+
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
+        wp.launch(_accumulate_multi_array_struct_kernel, dim=2, inputs=[strided_entries, out], device=device)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        graph_path = os.path.join(tmpdir, "struct_multi_views.wrp")
+        wp.capture_save(capture.graph, graph_path, inputs={"base": base}, outputs={"base": base, "out": out})
+
+        # Launch twice with updated named input `base` in a new process.
+        new_base = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+        loaded_outputs = _replay_struct_graph_in_subprocess(
+            test,
+            device,
+            graph_path,
+            {"base": ((4,), "float32"), "out": ((2,), "float32")},
+            inputs={"base": new_base},
+            launches=2,
+        )
+        # Launch 1: base[1]=3, out[0]=103; base[2]=5, out[1]=5.
+        # Launch 2: base[1]=4, out[0]=104; base[2]=7, out[1]=7.
+        np.testing.assert_allclose(loaded_outputs["base"], [1.0, 4.0, 7.0, 4.0], atol=1.0e-6)
+        np.testing.assert_allclose(loaded_outputs["out"], [104.0, 7.0], atol=1.0e-6)
+
+
+def test_save_load_struct_array_nested_and_indexed_fields(test, device):
+    """Transitively relocate nested struct arrays, meshes, grad buffers, and wp.indexedarray fields."""
+    wp.load_module(device=device)
+
+    mesh = wp.Mesh(
+        points=wp.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=wp.vec3, device=device),
+        indices=wp.array([0, 1, 2], dtype=int, device=device),
+    )
+    embedded_vals = wp.array([11.0], dtype=float, device=device)
+    child0_vals = wp.array([22.0], dtype=float, device=device)
+    child1_vals = wp.array([33.0, 44.0], dtype=float, device=device)
+
+    c0 = _NestedLeafEntry()
+    c0.values = child0_vals
+    c0.mesh = mesh.id
+    c1 = _NestedLeafEntry()
+    c1.values = child1_vals
+    children = wp.array([c0, c1], dtype=_NestedLeafEntry, device=device)
+
+    indexed_base = wp.array([100.0, 200.0, 300.0, 400.0], dtype=float, device=device)
+    indexed_ids = wp.array([1, 3], dtype=int, device=device)
+
+    parent = _NestedParentEntry()
+    parent.embedded.values = embedded_vals
+    parent.children = children
+    parent.indexed = wp.indexedarray(indexed_base, [indexed_ids])
+
+    entries = wp.array([parent], dtype=_NestedParentEntry, device=device)
+    out = wp.zeros(5, dtype=float, device=device)
+
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
+        wp.launch(_read_nested_and_indexed_struct_kernel, dim=1, inputs=[entries, out], device=device)
+
+    wp.capture_launch(capture.graph)
+    wp.synchronize_device(device)
+    expected = [11.0, 22.0, 44.0, 600.0, 2.0]
+    np.testing.assert_allclose(out.numpy(), expected, atol=1.0e-6)
+    out.zero_()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        graph_path = os.path.join(tmpdir, "struct_nested_indexed.wrp")
+        wp.capture_save(capture.graph, graph_path, outputs={"out": out})
+        loaded_outputs = _replay_struct_graph_in_subprocess(test, device, graph_path, {"out": ((5,), "float32")})
+        np.testing.assert_allclose(loaded_outputs["out"], expected, atol=1.0e-6)
+
+    # Also verify grad pointer relocation for a requires_grad=True field array under Tape.backward().
+    vals = wp.array([4.0], dtype=float, device=device, requires_grad=True)
+    grad_entry = _ArrayFieldEntry()
+    grad_entry.values = vals
+    grad_entries = wp.array([grad_entry], dtype=_ArrayFieldEntry, device=device, requires_grad=True)
+    grad_out = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+    grad_out.grad.fill_(2.0)
+
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as grad_capture:
+        tape = wp.Tape()
+        with tape:
+            wp.launch(_scale_struct_array_field_kernel, dim=1, inputs=[grad_entries, grad_out], device=device)
+        tape.backward(grads={grad_out: grad_out.grad})
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        grad_path = os.path.join(tmpdir, "struct_grad_field.wrp")
+        wp.capture_save(grad_capture.graph, grad_path, outputs={"out": grad_out, "vals_grad": vals.grad})
+        loaded_grad = _replay_struct_graph_in_subprocess(
+            test, device, grad_path, {"out": ((1,), "float32"), "vals_grad": ((1,), "float32")}
+        )
+        np.testing.assert_allclose(loaded_grad["out"], [12.0], atol=1.0e-6)
+        np.testing.assert_allclose(loaded_grad["vals_grad"], [6.0], atol=1.0e-6)
+
+
+def test_save_load_struct_array_save_before_launch_and_resave(test, device):
+    """Tolerate invalid unlaunched output pointers and update relocations cleanly on re-save."""
+    wp.load_module(device=device)
+
+    # 1. Saving before first launch must ignore stale/invalid pointers in an output struct array.
+    stale_arr = wp.array([9.0], dtype=float, device=device)
+    stale_entry = _ArrayFieldEntry()
+    stale_entry.values = stale_arr
+    entries_out = wp.array([stale_entry], dtype=_ArrayFieldEntry, device=device)
+    del stale_entry, stale_arr
+    gc.collect()
+
+    live_src = wp.array([7.0], dtype=float, device=device)
+    out = wp.zeros(1, dtype=float, device=device)
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture_overwrite:
+        wp.launch(_overwrite_array_field_struct_kernel, dim=1, inputs=[live_src, entries_out, out], device=device)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        overwrite_path = os.path.join(tmpdir, "overwrite_before_launch.wrp")
+        wp.capture_save(capture_overwrite.graph, overwrite_path, outputs={"out": out})
+        loaded_outputs = _replay_struct_graph_in_subprocess(test, device, overwrite_path, {"out": ((1,), "float32")})
+        np.testing.assert_allclose(loaded_outputs["out"], [7.0], atol=1.0e-6)
+
+    # 2. Re-saving after replacing the field array inside entries must use the updated target region.
+    v1 = _ArrayFieldEntry()
+    v1.values = wp.array([3.0], dtype=float, device=device)
+    entries = wp.array([v1], dtype=_ArrayFieldEntry, device=device)
+    out2 = wp.zeros(1, dtype=float, device=device)
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture_resave:
+        wp.launch(_read_first_struct_array_kernel, dim=1, inputs=[entries, out2], device=device)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        resave_path = os.path.join(tmpdir, "resave_struct.wrp")
+        wp.capture_save(capture_resave.graph, resave_path, outputs={"out": out2})
+        first_outputs = _replay_struct_graph_in_subprocess(test, device, resave_path, {"out": ((1,), "float32")})
+        np.testing.assert_allclose(first_outputs["out"], [3.0], atol=1.0e-6)
+
+        v2 = _ArrayFieldEntry()
+        v2.values = wp.array([8.0], dtype=float, device=device)
+        entries.assign([v2])
+        wp.capture_save(capture_resave.graph, resave_path, outputs={"out": out2})
+        second_outputs = _replay_struct_graph_in_subprocess(test, device, resave_path, {"out": ((1,), "float32")})
+        np.testing.assert_allclose(second_outputs["out"], [8.0], atol=1.0e-6)
+
+
+def _test_load_rejects_invalid_data_relocations(self):
+    """Malformed memory data relocations must fail loading cleanly."""
+    wp.load_module(device="cpu")
+    value = _ArrayFieldEntry()
+    value.values = wp.array([5.0], dtype=float, device="cpu")
+    entries = wp.array([value], dtype=_ArrayFieldEntry, device="cpu")
+    out = wp.zeros(1, dtype=float, device="cpu")
+
+    with wp.ScopedCapture(device="cpu", apic=True, force_module_load=False) as capture:
+        wp.launch(_read_first_struct_array_kernel, dim=1, inputs=[entries, out], device="cpu")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base_path = os.path.join(tmpdir, "valid.wrp")
+        wp.capture_save(capture.graph, base_path, outputs={"out": out})
+        base_metadata = _read_apic_section(base_path, _APIC_SECTION_METADATA)
+        base_memory = _read_apic_section(base_path, _APIC_SECTION_MEMORY)
+        reloc_offset = len(base_metadata) - _WRP_DATA_RELOCATION.size
+        region_id, offset, target_rid, target_off = _WRP_DATA_RELOCATION.unpack_from(base_metadata, reloc_offset)
+
+        for name, values, pattern in (
+            (
+                "missing_region",
+                (0xFFFFFFFE, offset, target_rid, target_off),
+                "data relocation refers to missing region",
+            ),
+            ("offset_oob", (region_id, 1024, target_rid, target_off), "data relocation is out of bounds"),
+            ("offset_overflow", (region_id, (1 << 64) - 1, target_rid, target_off), "data relocation is out of bounds"),
+            ("missing_target", (region_id, offset, 0xFFFFFFFE, target_off), "missing target region"),
+            ("target_oob", (region_id, offset, target_rid, 4), "data relocation target is out of bounds"),
+            (
+                "target_overflow",
+                (region_id, offset, target_rid, (1 << 64) - 1),
+                "data relocation target is out of bounds",
+            ),
+        ):
+            with self.subTest(case=name):
+                bad_path = os.path.join(tmpdir, f"bad_{name}.wrp")
+                wp.capture_save(capture.graph, bad_path, outputs={"out": out})
+                metadata = bytearray(base_metadata)
+                _WRP_DATA_RELOCATION.pack_into(metadata, reloc_offset, *values)
+                _replace_apic_section(bad_path, _APIC_SECTION_METADATA, metadata)
+                with suppress_native_error_output(), self.assertRaisesRegex(RuntimeError, pattern):
+                    wp.capture_load(bad_path, device="cpu")
+
+        # Clearing has_initial_data on the destination region must also fail load cleanly.
+        uninit_path = os.path.join(tmpdir, "bad_uninit.wrp")
+        wp.capture_save(capture.graph, uninit_path, outputs={"out": out})
+        mem = bytearray(base_memory)
+        region_count = _APIC_UINT32.unpack_from(mem, 0)[0]
+        cursor = _APIC_UINT32.size
+        rebuilt = bytearray(_APIC_UINT32.pack(region_count))
+        for _ in range(region_count):
+            rid, esize, rsize, has_init = _APIC_MEMORY_REGION_RECORD.unpack_from(mem, cursor)
+            cursor += _APIC_MEMORY_REGION_RECORD.size
+            data_bytes = mem[cursor : cursor + rsize] if has_init else b""
+            cursor += len(data_bytes)
+            if rid == region_id:
+                rebuilt.extend(_APIC_MEMORY_REGION_RECORD.pack(rid, esize, rsize, 0))
+            else:
+                rebuilt.extend(_APIC_MEMORY_REGION_RECORD.pack(rid, esize, rsize, has_init))
+                rebuilt.extend(data_bytes)
+        _replace_apic_section(uninit_path, _APIC_SECTION_MEMORY, rebuilt)
+        with suppress_native_error_output(), self.assertRaisesRegex(RuntimeError, "uninitialized region"):
+            wp.capture_load(uninit_path, device="cpu")
+
+
+def _test_load_rejects_invalid_memtile_relocs(self):
+    """Malformed APIC_OP_MEMTILE relocation metadata must fail loading cleanly."""
+    wp.load_module(device="cpu")
+    value = _ArrayFieldEntry()
+    value.values = wp.array([5.0], dtype=float, device="cpu")
+    entries = wp.zeros(1, dtype=_ArrayFieldEntry, device="cpu")
+    out = wp.zeros(1, dtype=float, device="cpu")
+
+    with wp.ScopedCapture(device="cpu", apic=True, force_module_load=False) as capture:
+        entries.fill_(value)
+        wp.launch(_read_first_struct_array_kernel, dim=1, inputs=[entries, out], device="cpu")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base_path = os.path.join(tmpdir, "valid_memtile.wrp")
+        wp.capture_save(capture.graph, base_path, outputs={"out": out})
+        base_ops = _read_apic_section(base_path, _APIC_SECTION_OPERATIONS)
+        rec_off = _APIC_UINT32.size
+        rec = list(_APIC_MEMTILE_RECORD.unpack_from(base_ops, rec_off))
+        self.assertEqual(rec[0], _APIC_OP_MEMTILE)
+        srcsize = rec[3]
+        num_relocs = rec[6]
+        self.assertGreater(num_relocs, 0)
+        reloc0_off = rec_off + _APIC_MEMTILE_RECORD.size + srcsize
+        reloc0 = list(_WRP_LAUNCH_PTR_LOC.unpack_from(base_ops, reloc0_off))
+
+        for name, mutate in (
+            ("nonzero_pad", lambda ops: _APIC_MEMTILE_RECORD.pack_into(ops, rec_off, *rec[:7], 1)),
+            ("num_relocs_oob", lambda ops: _APIC_MEMTILE_RECORD.pack_into(ops, rec_off, *rec[:6], num_relocs + 1, 0)),
+            (
+                "unknown_kind",
+                lambda ops: _WRP_LAUNCH_PTR_LOC.pack_into(ops, reloc0_off, reloc0[0], reloc0[1], reloc0[2], 99),
+            ),
+            (
+                "offset_oob",
+                lambda ops: _WRP_LAUNCH_PTR_LOC.pack_into(
+                    ops, reloc0_off, srcsize - 4, reloc0[1], reloc0[2], reloc0[3]
+                ),
+            ),
+            (
+                "offset_overflow",
+                lambda ops: _WRP_LAUNCH_PTR_LOC.pack_into(ops, reloc0_off, 0xFFFFFFFF, reloc0[1], reloc0[2], reloc0[3]),
+            ),
+        ):
+            with self.subTest(case=name):
+                bad_path = os.path.join(tmpdir, f"bad_memtile_{name}.wrp")
+                wp.capture_save(capture.graph, bad_path, outputs={"out": out})
+                ops = bytearray(base_ops)
+                mutate(ops)
+                _replace_apic_section(bad_path, _APIC_SECTION_OPERATIONS, ops)
+                with suppress_native_error_output(), self.assertRaises(RuntimeError):
+                    wp.capture_load(bad_path, device="cpu")
+
+
+TestApic.test_load_rejects_invalid_data_relocations = _test_load_rejects_invalid_data_relocations
+TestApic.test_load_rejects_invalid_memtile_relocs = _test_load_rejects_invalid_memtile_relocs
+
+add_function_test(
+    TestApic,
+    "test_save_load_struct_array_field_cross_process",
+    test_save_load_struct_array_field_cross_process,
+    devices=devices_with_cuda_graph_module_load,
+)
+add_function_test(
+    TestApic,
+    "test_save_load_struct_array_multiple_fields_read_write_and_views",
+    test_save_load_struct_array_multiple_fields_read_write_and_views,
+    devices=devices_with_cuda_graph_module_load,
+)
+add_function_test(
+    TestApic,
+    "test_save_load_struct_array_nested_and_indexed_fields",
+    test_save_load_struct_array_nested_and_indexed_fields,
+    devices=devices_with_cuda_graph_module_load,
+)
+add_function_test(
+    TestApic,
+    "test_save_load_struct_array_save_before_launch_and_resave",
+    test_save_load_struct_array_save_before_launch_and_resave,
+    devices=devices_with_cuda_graph_module_load,
+)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

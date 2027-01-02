@@ -136,6 +136,23 @@ WP_API void wp_apic_register_binding(APICState* state, const char* name, uint32_
 WP_API void
 wp_apic_register_ptr_location(APICState* state, uint32_t region_id, uint64_t offset, uint64_t stride, uint64_t count);
 
+// Register a single 8-byte data pointer stored inside a snapshotted memory region
+// (for example, an embedded wp::array_t data/grad pointer or indexedarray_t index
+// pointer inside an array of structs) to be patched at load time with
+// (target_region.ptr + target_offset).
+WP_API void wp_apic_register_data_relocation(
+    APICState* state, uint32_t region_id, uint64_t offset, uint32_t target_region_id, uint64_t target_offset
+);
+
+// Clear previously registered memory data relocations before re-scanning snapshots
+// during capture_save().
+WP_API void wp_apic_clear_data_relocations(APICState* state);
+
+// Stage value-blob relocations to attach to the next APIC_OP_MEMTILE recorded on
+// ``state``. Passing nullptr / 0 clears any staged relocations.
+WP_API void
+wp_apic_set_pending_memtile_relocs(APICState* state, const APICLaunchPtrLocation* relocs, uint32_t num_relocs);
+
 // Test membership in the live mesh registries without dereferencing an unknown ID.
 WP_API bool wp_apic_is_mesh(uint64_t mesh_id);
 

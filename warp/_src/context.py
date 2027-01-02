@@ -7817,7 +7817,12 @@ class Runtime:
             self.core.wp_memcpy_batch.restype = ctypes.c_bool
 
             # ---- APIC (API Capture) bindings ----
-            from warp._src.apic.types import APICCudaCompileRecipe, APICLaunchInfo, APICModuleBytes  # noqa: PLC0415
+            from warp._src.apic.types import (  # noqa: PLC0415
+                APICCudaCompileRecipe,
+                APICLaunchInfo,
+                APICLaunchPtrLocation,
+                APICModuleBytes,
+            )
 
             self.core.wp_apic_create_state.argtypes = []
             self.core.wp_apic_create_state.restype = ctypes.c_void_p
@@ -7929,6 +7934,22 @@ class Runtime:
                 ctypes.c_uint64,
             ]
             self.core.wp_apic_register_ptr_location.restype = None
+            self.core.wp_apic_register_data_relocation.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+            ]
+            self.core.wp_apic_register_data_relocation.restype = None
+            self.core.wp_apic_clear_data_relocations.argtypes = [ctypes.c_void_p]
+            self.core.wp_apic_clear_data_relocations.restype = None
+            self.core.wp_apic_set_pending_memtile_relocs.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(APICLaunchPtrLocation),
+                ctypes.c_uint32,
+            ]
+            self.core.wp_apic_set_pending_memtile_relocs.restype = None
             self.core.wp_apic_register_memory_region.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_uint32,
@@ -15882,65 +15903,89 @@ def capture_save(
             runtime.core.wp_apic_register_binding(state, name.encode("utf-8"), region_id)
 
     # Snapshot memory: copy device data to host and register with C++. Meshes
-    # referenced only through handles stored in a snapshot are collected here so
-    # they are serialized alongside the meshes passed as kernel arguments.
+    # and nested arrays referenced only through snapshots (e.g. handle or
+    # wp.array fields stored inside struct arrays) are discovered transitively
+    # here so they are serialized alongside kernel arguments.
     # Independent wrappers can share a native region ID with different capacities.
-    # Keep the largest extent so handle scans cover all views and a smaller alias
-    # cannot overwrite the region's saved data.
+    # Keep the largest extent so handle and array scans cover all views and a
+    # smaller alias cannot overwrite the region's saved data.
+    runtime.core.wp_apic_clear_data_relocations(state)
     snapshot_regions = {}
     for region_id, base_ptr, capacity, _base in apic_capture._regions.values():
         if region_id not in snapshot_regions or capacity > snapshot_regions[region_id][1]:
             snapshot_regions[region_id] = (base_ptr, capacity)
 
     mesh_ids = set(apic_capture.collected_mesh_ids)
-    for region_id, (base_ptr, capacity) in snapshot_regions.items():
-        if graph.device.is_cuda:
-            if region_id in apic_capture._transient_regions:
-                # Allocated during capture (graph-scoped): its backing is gone now
-                # and its content is regenerated on replay. Serialize the size only
-                # and skip the device-to-host copy (which would fail and poison the
-                # CUDA context for the rebuild).
-                runtime.core.wp_apic_register_memory_region(state, region_id, capacity, 1, ctypes.c_void_p(0))
-                continue
-            # D2H copy for device memory
-            host_buf = (ctypes.c_uint8 * capacity)()
-            ok = runtime.core.wp_memcpy_d2h(
-                graph.device.context,
-                ctypes.addressof(host_buf),
-                ctypes.c_void_p(base_ptr),
-                capacity,
-                graph.device.stream.cuda_stream,
-            )
-            warp.synchronize_device(graph.device)
-            if not ok:
-                # Graph-scoped (capture-time) allocations are handled above via the
-                # transient-region branch (size-only, regenerated on replay). Any
-                # non-transient region whose memory is not host-readable here is
-                # unexpected: saving it size-only would silently drop its initial data
-                # and corrupt the replay, so fail loudly instead.
-                raise RuntimeError(
-                    f"APIC: region {region_id} could not be snapshotted for capture_save "
-                    f"(device-to-host copy failed for a non-transient region); the saved "
-                    f"graph would be missing this region's initial data."
+    snapshotted = {}
+    scanned_handle_runs = set()
+    scanned_array_runs = set()
+    emitted_data_relocs = set()
+    live_array_index = []
+    pending_regions = list(snapshot_regions.keys())
+    while pending_regions:
+        region_id = pending_regions.pop(0)
+        base_ptr, capacity = snapshot_regions[region_id]
+        if region_id not in snapshotted or snapshotted[region_id][1] < capacity:
+            if graph.device.is_cuda:
+                if region_id in apic_capture._transient_regions:
+                    # Allocated during capture (graph-scoped): its backing is gone now
+                    # and its content is regenerated on replay. Serialize the size only
+                    # and skip the device-to-host copy (which would fail and poison the
+                    # CUDA context for the rebuild).
+                    runtime.core.wp_apic_register_memory_region(state, region_id, capacity, 1, ctypes.c_void_p(0))
+                    snapshotted[region_id] = (0, capacity, None)
+                    continue
+                # D2H copy for device memory
+                host_buf = (ctypes.c_uint8 * capacity)()
+                ok = runtime.core.wp_memcpy_d2h(
+                    graph.device.context,
+                    ctypes.addressof(host_buf),
+                    ctypes.c_void_p(base_ptr),
+                    capacity,
+                    graph.device.stream.cuda_stream,
                 )
-            runtime.core.wp_apic_register_memory_region(
-                state,
-                region_id,
-                capacity,
-                1,
-                ctypes.addressof(host_buf),
-            )
-            mesh_ids.update(apic_capture.collect_region_mesh_ids(region_id, ctypes.addressof(host_buf), capacity))
-        else:
-            # CPU memory: pass pointer directly
-            runtime.core.wp_apic_register_memory_region(
-                state,
-                region_id,
-                capacity,
-                1,
-                ctypes.c_void_p(base_ptr),
-            )
-            mesh_ids.update(apic_capture.collect_region_mesh_ids(region_id, base_ptr, capacity))
+                warp.synchronize_device(graph.device)
+                if not ok:
+                    # Graph-scoped (capture-time) allocations are handled above via the
+                    # transient-region branch (size-only, regenerated on replay). Any
+                    # non-transient region whose memory is not host-readable here is
+                    # unexpected: saving it size-only would silently drop its initial data
+                    # and corrupt the replay, so fail loudly instead.
+                    raise RuntimeError(
+                        f"APIC: region {region_id} could not be snapshotted for capture_save "
+                        f"(device-to-host copy failed for a non-transient region); the saved "
+                        f"graph would be missing this region's initial data."
+                    )
+                host_ptr = ctypes.addressof(host_buf)
+                runtime.core.wp_apic_register_memory_region(state, region_id, capacity, 1, host_ptr)
+                snapshotted[region_id] = (host_ptr, capacity, host_buf)
+            else:
+                # CPU memory: pass pointer directly
+                runtime.core.wp_apic_register_memory_region(
+                    state,
+                    region_id,
+                    capacity,
+                    1,
+                    ctypes.c_void_p(base_ptr),
+                )
+                snapshotted[region_id] = (base_ptr, capacity, None)
+
+        host_ptr, cap, _ = snapshotted[region_id]
+        if not host_ptr:
+            continue
+        mesh_ids.update(apic_capture.collect_region_mesh_ids(region_id, host_ptr, cap, scanned_handle_runs))
+        touched = apic_capture.collect_region_array_relocations(
+            region_id,
+            host_ptr,
+            cap,
+            snapshot_regions,
+            scanned_array_runs,
+            emitted_data_relocs,
+            live_array_index,
+        )
+        for target_rid in touched:
+            if target_rid not in pending_regions:
+                pending_regions.append(target_rid)
 
     # Stage both artifact components on the destination filesystem. Export or
     # serialization failures must leave any previously saved graph intact.
