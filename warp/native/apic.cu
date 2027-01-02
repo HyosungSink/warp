@@ -15,6 +15,7 @@
 #include "apic.h"
 #include "apic_internal.h"
 #include "mesh.h"
+#include "texture.h"
 #include "version.h"
 
 #include <algorithm>
@@ -196,6 +197,77 @@ bool wp_apic_register_mesh(APICState* state, uint64_t mesh_id)
     return true;
 }
 
+bool apic_create_cuda_textures(APICGraph* graph, const uint8_t* textures_ptr)
+{
+    ContextGuard guard(graph->cuda_context);
+
+    for (const APICGraph::LoadedTexture& item : graph->texture_records) {
+        const APICTextureRecord& rec = item.record;
+        int shape[3] = { rec.width, rec.height, rec.depth };
+        const bool is_mipmapped = rec.num_mip_levels > 1;
+        uint64_t array_handle = wp_texture_create_device(
+            graph->cuda_context, rec.ndim, shape, rec.num_channels, rec.dtype, rec.surface_access != 0,
+            rec.num_mip_levels
+        );
+        if (array_handle == 0)
+            return false;
+
+        const int bytes_per_channel = wp::get_texture_bytes_per_channel(rec.dtype);
+        size_t offset = 0;
+        for (int level = 0; level < rec.num_mip_levels; ++level) {
+            CUarray level_array = nullptr;
+            if (is_mipmapped) {
+                if (!check_cu(cuMipmappedArrayGetLevel_f(
+                        &level_array, reinterpret_cast<CUmipmappedArray>(array_handle), static_cast<unsigned>(level)
+                    ))) {
+                    wp_texture_destroy_device(graph->cuda_context, array_handle, is_mipmapped);
+                    wp::set_error_string("Warp APIC error: failed to query restored CUDA mipmap level %d", level);
+                    return false;
+                }
+            } else {
+                level_array = reinterpret_cast<CUarray>(array_handle);
+            }
+
+            const size_t width_bytes
+                = static_cast<size_t>(item.mip_widths[level]) * rec.num_channels * bytes_per_channel;
+            const size_t level_bytes = width_bytes * static_cast<size_t>(item.mip_heights[level])
+                * static_cast<size_t>(item.mip_depths[level]);
+
+            CUDA_MEMCPY3D copy_params = {};
+            copy_params.WidthInBytes = width_bytes;
+            copy_params.Height = static_cast<size_t>(item.mip_heights[level]);
+            copy_params.Depth = static_cast<size_t>(item.mip_depths[level]);
+            copy_params.srcMemoryType = CU_MEMORYTYPE_HOST;
+            copy_params.srcHost = textures_ptr + item.data_offset + offset;
+            copy_params.srcPitch = width_bytes;
+            copy_params.srcHeight = static_cast<size_t>(item.mip_heights[level]);
+            copy_params.dstMemoryType = CU_MEMORYTYPE_ARRAY;
+            copy_params.dstArray = level_array;
+
+            if (!check_cu(cuMemcpy3D_f(&copy_params))) {
+                wp_texture_destroy_device(graph->cuda_context, array_handle, is_mipmapped);
+                wp::set_error_string("Warp APIC error: host-to-device copy failed for texture mip level %d", level);
+                return false;
+            }
+            offset += level_bytes;
+        }
+
+        int address_modes[3] = { rec.address_mode_u, rec.address_mode_v, rec.address_mode_w };
+        uint64_t tex_handle = wp_texture_object_create_device(
+            graph->cuda_context, array_handle, rec.ndim, rec.filter_mode, rec.mip_filter_mode, address_modes,
+            rec.use_normalized_coords != 0, rec.num_mip_levels
+        );
+        if (tex_handle == 0) {
+            wp_texture_destroy_device(graph->cuda_context, array_handle, is_mipmapped);
+            return false;
+        }
+
+        graph->created_cuda_textures.push_back({ tex_handle, array_handle, is_mipmapped });
+        graph->texture_ptr_remap[rec.original_handle] = tex_handle;
+    }
+
+    return true;
+}
 
 // APICGraph is defined in apic_internal.h. The destructor is defined
 // here (CUDA builds) because it uses CUDA APIs to free device resources.
@@ -214,6 +286,12 @@ APICGraph::~APICGraph()
     // a loaded graph can be garbage-collected during another capture
     release_or_defer(ReleaseKind::GraphExec, cuda_context, (uint64_t)cuda_graph_exec);
     release_or_defer(ReleaseKind::Graph, cuda_context, (uint64_t)cuda_graph);
+    for (const CreatedCudaTexture& tex : created_cuda_textures) {
+        if (tex.tex_handle)
+            wp_texture_object_destroy_device(cuda_context, tex.tex_handle);
+        if (tex.array_handle)
+            wp_texture_destroy_device(cuda_context, tex.array_handle, tex.is_mipmapped);
+    }
     for (auto& pair : regions)
         release_or_defer(ReleaseKind::DeviceFree, cuda_context, (uint64_t)pair.second.ptr);
     if (scan_temp_storage)
@@ -468,6 +546,23 @@ static bool apic_replay_ops_into_cuda_capture(
                         case APIC_RELOC_NULL:
                             patched = 0;
                             break;
+                        case APIC_RELOC_TEXTURE: {
+                            if (reloc->region_offset == 0) {
+                                patched = 0;
+                            } else {
+                                auto it = graph->texture_ptr_remap.find(reloc->region_offset);
+                                if (it == graph->texture_ptr_remap.end()) {
+                                    delete[] buf;
+                                    wp::set_error_string(
+                                        "Warp APIC error: unresolved TEXTURE relocation (handle=0x%llx)",
+                                        (unsigned long long)reloc->region_offset
+                                    );
+                                    return false;
+                                }
+                                patched = it->second;
+                            }
+                            break;
+                        }
                         }
                         memcpy(buf + reloc->value_byte_offset, &patched, sizeof(uint64_t));
                     }

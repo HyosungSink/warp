@@ -23,6 +23,7 @@
 #include "error.h"
 #include "hashgrid.h"
 #include "mesh.h"
+#include "texture.h"
 #include "version.h"
 
 #include <algorithm>
@@ -37,6 +38,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <unordered_set>
 
 // Convert a strided view into its lowest touched byte and full backing span,
 // including negative strides whose logical first element is not the base.
@@ -379,6 +381,20 @@ void wp_apic_register_ptr_location(
     loc.stride = stride;
     loc.count = count;
     state->ptr_locations.push_back(loc);
+}
+
+void wp_apic_register_texture_ptr_location(
+    APICState* state, uint32_t region_id, uint64_t offset, uint64_t stride, uint64_t count
+)
+{
+    if (!state)
+        return;
+    APICMemoryPtrLocation loc;
+    loc.region_id = region_id;
+    loc.offset = offset;
+    loc.stride = stride;
+    loc.count = count;
+    state->texture_ptr_locations.push_back(loc);
 }
 
 void wp_apic_register_cpu_kernel(
@@ -1540,6 +1556,190 @@ bool wp_apic_register_mesh(APICState* state, uint64_t mesh_id) { return apic_reg
 #endif  // !WP_ENABLE_CUDA
 
 // ============================================================================
+// Texture Registration and Validation
+// ============================================================================
+
+static_assert(
+    APIC_TEXTURE_MAX_MIP_LEVELS == WP_TEXTURE_MAX_MIP_LEVELS,
+    "APIC_TEXTURE_MAX_MIP_LEVELS must match WP_TEXTURE_MAX_MIP_LEVELS"
+);
+
+bool apic_compute_texture_data_size(
+    const APICTextureRecord& rec,
+    int32_t mip_widths[APIC_TEXTURE_MAX_MIP_LEVELS],
+    int32_t mip_heights[APIC_TEXTURE_MAX_MIP_LEVELS],
+    int32_t mip_depths[APIC_TEXTURE_MAX_MIP_LEVELS],
+    uint64_t& total_bytes_out
+)
+{
+    if (rec.ndim < 1 || rec.ndim > 3) {
+        wp::set_error_string("Warp APIC error: invalid texture ndim %u", static_cast<unsigned>(rec.ndim));
+        return false;
+    }
+    if (rec.width <= 0 || (rec.ndim == 1 ? rec.height != 0 : rec.height <= 0)
+        || (rec.ndim <= 2 ? rec.depth != 0 : rec.depth <= 0)) {
+        wp::set_error_string(
+            "Warp APIC error: invalid texture dimensions (%d, %d, %d)", rec.width, rec.height, rec.depth
+        );
+        return false;
+    }
+    if (rec.num_channels != 1 && rec.num_channels != 2 && rec.num_channels != 4) {
+        wp::set_error_string(
+            "Warp APIC error: invalid texture channel count %u", static_cast<unsigned>(rec.num_channels)
+        );
+        return false;
+    }
+    const int bytes_per_channel = wp::get_texture_bytes_per_channel(rec.dtype);
+    if (bytes_per_channel <= 0 || rec.dtype > WP_TEXTURE_DTYPE_INT32) {
+        wp::set_error_string("Warp APIC error: invalid texture dtype %u", static_cast<unsigned>(rec.dtype));
+        return false;
+    }
+    if (rec.filter_mode > WP_TEXTURE_FILTER_LINEAR || rec.mip_filter_mode > WP_TEXTURE_FILTER_LINEAR) {
+        wp::set_error_string("Warp APIC error: invalid texture filter mode");
+        return false;
+    }
+    if (rec.address_mode_u > WP_TEXTURE_ADDRESS_BORDER || rec.address_mode_v > WP_TEXTURE_ADDRESS_BORDER
+        || rec.address_mode_w > WP_TEXTURE_ADDRESS_BORDER) {
+        wp::set_error_string("Warp APIC error: invalid texture address mode");
+        return false;
+    }
+    if (rec.use_normalized_coords > 1 || rec.surface_access > 1) {
+        wp::set_error_string("Warp APIC error: invalid texture flags");
+        return false;
+    }
+    for (uint8_t byte : rec._reserved) {
+        if (byte != 0) {
+            wp::set_error_string("Warp APIC error: non-zero reserved bytes in texture record");
+            return false;
+        }
+    }
+    if (rec.num_mip_levels < 1 || rec.num_mip_levels > WP_TEXTURE_MAX_MIP_LEVELS) {
+        wp::set_error_string(
+            "Warp APIC error: invalid texture mip level count %u", static_cast<unsigned>(rec.num_mip_levels)
+        );
+        return false;
+    }
+    if ((rec.dtype == WP_TEXTURE_DTYPE_INT32 || rec.dtype == WP_TEXTURE_DTYPE_UINT32)
+        && (rec.filter_mode != WP_TEXTURE_FILTER_CLOSEST
+            || (rec.num_mip_levels > 1 && rec.mip_filter_mode != WP_TEXTURE_FILTER_CLOSEST))) {
+        wp::set_error_string("Warp APIC error: 32-bit integer textures require CLOSEST filter mode");
+        return false;
+    }
+    if (rec.num_mip_levels > 1 && rec.surface_access != 0) {
+        wp::set_error_string("Warp APIC error: surface_access is not supported for mipmapped textures");
+        return false;
+    }
+
+    int32_t max_dim = rec.width;
+    if (rec.ndim > 1)
+        max_dim = std::max(max_dim, rec.height);
+    if (rec.ndim > 2)
+        max_dim = std::max(max_dim, rec.depth);
+    int full_chain_levels = 1;
+    for (int32_t d = max_dim; d > 1; d >>= 1)
+        full_chain_levels++;
+    if (rec.num_mip_levels > full_chain_levels) {
+        wp::set_error_string(
+            "Warp APIC error: texture mip level count %u exceeds maximum %d for dimensions",
+            static_cast<unsigned>(rec.num_mip_levels), full_chain_levels
+        );
+        return false;
+    }
+
+    int32_t w = rec.width;
+    int32_t h = rec.ndim > 1 ? rec.height : 1;
+    int32_t d = rec.ndim > 2 ? rec.depth : 1;
+    uint64_t total_bytes = 0;
+    const uint64_t texel_bytes = static_cast<uint64_t>(rec.num_channels) * static_cast<uint64_t>(bytes_per_channel);
+    for (int level = 0; level < rec.num_mip_levels; ++level) {
+        mip_widths[level] = w;
+        mip_heights[level] = h;
+        mip_depths[level] = d;
+
+        uint64_t row_bytes = 0;
+        uint64_t slice_bytes = 0;
+        uint64_t level_bytes = 0;
+        if (!apic_mul_check(static_cast<uint64_t>(w), texel_bytes, &row_bytes)
+            || !apic_mul_check(row_bytes, static_cast<uint64_t>(h), &slice_bytes)
+            || !apic_mul_check(slice_bytes, static_cast<uint64_t>(d), &level_bytes)
+            || total_bytes > SIZE_MAX - level_bytes) {
+            wp::set_error_string("Warp APIC error: texture byte size overflow");
+            return false;
+        }
+        total_bytes += level_bytes;
+
+        w = std::max(1, w / 2);
+        if (rec.ndim > 1)
+            h = std::max(1, h / 2);
+        if (rec.ndim > 2)
+            d = std::max(1, d / 2);
+    }
+
+    total_bytes_out = total_bytes;
+    return true;
+}
+
+bool wp_apic_is_texture(void* context, uint64_t tex_handle)
+{
+    if (tex_handle == 0)
+        return false;
+    if (!context)
+        return wp::texture_is_live_host(tex_handle);
+#if WP_ENABLE_CUDA
+    return wp::texture_is_live_device(context, tex_handle);
+#else
+    return false;
+#endif
+}
+
+void wp_apic_clear_textures(APICState* state)
+{
+    if (state)
+        state->texture_records.clear();
+}
+
+bool wp_apic_register_texture(APICState* state, uint64_t tex_handle, void* context)
+{
+    if (!state || tex_handle == 0)
+        return true;
+
+    APICState::TextureSnapshot snap;
+    if (context != nullptr) {
+        if (state->is_cpu) {
+            wp::set_error_string("Warp APIC error: CPU capture cannot serialize a CUDA texture");
+            return false;
+        }
+#if WP_ENABLE_CUDA
+        if (!wp::texture_snapshot_device(context, tex_handle, snap.record, snap.data))
+            return false;
+#else
+        wp::set_error_string("Warp APIC error: CUDA is not enabled");
+        return false;
+#endif
+    } else {
+        if (!state->is_cpu) {
+            wp::set_error_string("Warp APIC error: CUDA capture cannot serialize a host texture");
+            return false;
+        }
+        if (!wp::texture_snapshot_host(tex_handle, snap.record, snap.data)) {
+            wp::set_error_string(
+                "Warp APIC error: invalid or expired host texture handle 0x%llx", (unsigned long long)tex_handle
+            );
+            return false;
+        }
+    }
+
+    for (auto& existing : state->texture_records) {
+        if (existing.record.original_handle == tex_handle) {
+            existing = std::move(snap);
+            return true;
+        }
+    }
+    state->texture_records.push_back(std::move(snap));
+    return true;
+}
+
+// ============================================================================
 // Graph-side helpers (shared between CUDA and non-CUDA builds)
 // ============================================================================
 
@@ -1567,6 +1767,10 @@ void apic_destroy_cpu_graph_resources(APICGraph* graph)
         wp_mesh_destroy_host(mesh_id);
     }
     graph->created_mesh_ids.clear();
+    for (uint64_t tex_handle : graph->created_host_textures) {
+        wp_texture_destroy_host(tex_handle);
+    }
+    graph->created_host_textures.clear();
     for (auto& pair : graph->regions) {
         free(pair.second.ptr);
     }
@@ -1723,7 +1927,8 @@ template <typename T> static T apic_read_value(const uint8_t*& ptr)
 class APICMetadataReader {
 public:
     APICMetadataReader(const uint8_t* data, size_t size)
-        : m_ptr(data)
+        : m_start(data)
+        , m_ptr(data)
         , m_end(data + size)
     {
     }
@@ -1756,9 +1961,19 @@ public:
         return true;
     }
 
+    bool skip(size_t size)
+    {
+        if (size > remaining())
+            return false;
+        m_ptr += size;
+        return true;
+    }
+
+    size_t offset() const { return static_cast<size_t>(m_ptr - m_start); }
     size_t remaining() const { return static_cast<size_t>(m_end - m_ptr); }
 
 private:
+    const uint8_t* m_start;
     const uint8_t* m_ptr;
     const uint8_t* m_end;
 };
@@ -1866,9 +2081,10 @@ bool apic_parse_metadata(const uint8_t* data, size_t size, APICGraph* graph)
     uint32_t num_params = 0;
     uint32_t num_meshes = 0;
     uint32_t num_ptr_locations = 0;
+    uint32_t num_texture_ptr_locations = 0;
     if (!reader.read(version) || !reader.read_string(graph->producer_version) || !reader.read(target_arch)
         || !reader.read(num_modules) || !reader.read(num_kernels) || !reader.read(num_params)
-        || !reader.read(num_meshes) || !reader.read(num_ptr_locations)) {
+        || !reader.read(num_meshes) || !reader.read(num_ptr_locations) || !reader.read(num_texture_ptr_locations)) {
         wp::set_error_string("Warp APIC error: Invalid APIC metadata header");
         return false;
     }
@@ -1976,6 +2192,16 @@ bool apic_parse_metadata(const uint8_t* data, size_t size, APICGraph* graph)
             return false;
         }
         graph->ptr_locations.push_back(loc);
+    }
+
+    for (uint32_t i = 0; i < num_texture_ptr_locations; i++) {
+        APICMemoryPtrLocation loc;
+        if (!reader.read(loc.region_id) || !reader.read(loc.offset) || !reader.read(loc.stride)
+            || !reader.read(loc.count)) {
+            wp::set_error_string("Warp APIC error: Invalid APIC texture-pointer-location record %u", i);
+            return false;
+        }
+        graph->texture_ptr_locations.push_back(loc);
     }
 
     if (reader.remaining() != 0) {
@@ -2141,44 +2367,176 @@ bool apic_create_meshes(APICGraph* graph)
     return true;
 }
 
+static bool apic_parse_textures(const uint8_t* data, size_t size, APICGraph* graph)
+{
+    if (!data)
+        return true;
+
+    APICMetadataReader reader(data, size);
+    uint32_t num_textures = 0;
+    if (!reader.read(num_textures)) {
+        wp::set_error_string("Warp APIC error: Invalid APIC textures section header");
+        return false;
+    }
+
+    std::unordered_set<uint64_t> seen_handles;
+    for (uint32_t i = 0; i < num_textures; i++) {
+        APICGraph::LoadedTexture loaded;
+        APICTextureRecord& rec = loaded.record;
+        if (!reader.read(rec)) {
+            wp::set_error_string("Warp APIC error: Invalid APIC texture record %u", i);
+            return false;
+        }
+        if (rec.original_handle == 0) {
+            wp::set_error_string("Warp APIC error: Invalid APIC texture record %u: null original handle", i);
+            return false;
+        }
+        if (!seen_handles.insert(rec.original_handle).second) {
+            wp::set_error_string(
+                "Warp APIC error: Invalid APIC texture record %u: duplicate handle 0x%llx", i,
+                (unsigned long long)rec.original_handle
+            );
+            return false;
+        }
+        if (graph->device_type == APIC_DEVICE_CUDA && rec.num_mip_levels > 1 && !rec.use_normalized_coords) {
+            wp::set_error_string("Warp APIC error: mipmapped CUDA texture requires normalized coordinates");
+            return false;
+        }
+
+        uint64_t expected_bytes = 0;
+        if (!apic_compute_texture_data_size(
+                rec, loaded.mip_widths, loaded.mip_heights, loaded.mip_depths, expected_bytes
+            ))
+            return false;
+        if (rec.data_size != expected_bytes) {
+            wp::set_error_string(
+                "Warp APIC error: Invalid APIC texture record %u: data size %llu does not match expected %llu", i,
+                (unsigned long long)rec.data_size, (unsigned long long)expected_bytes
+            );
+            return false;
+        }
+
+        loaded.data_offset = reader.offset();
+        if (!reader.skip(static_cast<size_t>(rec.data_size))) {
+            wp::set_error_string("Warp APIC error: Invalid APIC texture record %u: texel data is truncated", i);
+            return false;
+        }
+        graph->texture_records.push_back(loaded);
+    }
+
+    if (reader.remaining() != 0) {
+        wp::set_error_string(
+            "Warp APIC error: APIC textures section has %llu trailing bytes",
+            static_cast<unsigned long long>(reader.remaining())
+        );
+        return false;
+    }
+    return true;
+}
+
+static bool apic_create_textures(APICGraph* graph, const uint8_t* textures_ptr)
+{
+    if (graph->texture_records.empty())
+        return true;
+
+    if (!textures_ptr) {
+        wp::set_error_string("Warp APIC error: missing textures section data");
+        return false;
+    }
+
+    if (graph->device_type == APIC_DEVICE_CPU) {
+        for (APICGraph::LoadedTexture& item : graph->texture_records) {
+            const APICTextureRecord& rec = item.record;
+            int address_modes[3] = { rec.address_mode_u, rec.address_mode_v, rec.address_mode_w };
+            void* mip_data_ptrs[WP_TEXTURE_MAX_MIP_LEVELS] = {};
+            uint64_t new_handle = wp_texture_create_host(
+                rec.ndim, rec.num_mip_levels, item.mip_widths, item.mip_heights, item.mip_depths, rec.num_channels,
+                rec.dtype, rec.filter_mode, rec.mip_filter_mode, address_modes, rec.use_normalized_coords != 0,
+                mip_data_ptrs
+            );
+            if (new_handle == 0 || !mip_data_ptrs[0]) {
+                if (new_handle != 0)
+                    wp_texture_destroy_host(new_handle);
+                return false;
+            }
+
+            if (rec.data_size > 0)
+                memcpy(mip_data_ptrs[0], textures_ptr + item.data_offset, static_cast<size_t>(rec.data_size));
+
+            graph->created_host_textures.push_back(new_handle);
+            graph->texture_ptr_remap[rec.original_handle] = new_handle;
+        }
+        return true;
+    }
+
+#if WP_ENABLE_CUDA
+    return apic_create_cuda_textures(graph, textures_ptr);
+#else
+    wp::set_error_string("Warp APIC error: CUDA is not enabled");
+    return false;
+#endif
+}
+
 // Always read the original snapshot, even when locations overlap. Remapping
 // in place could interpret a restored ID as another saved ID if addresses are
 // reused. Patch a host copy and transfer each affected region only once.
 bool apic_fixup_ptr_locations(APICGraph* graph, const uint8_t* memory_ptr)
 {
     std::unordered_map<uint32_t, std::vector<uint8_t>> patched_regions;
-    for (const auto& loc : graph->ptr_locations) {
-        if (loc.count == 0)
-            continue;
-        auto region_it = graph->regions.find(loc.region_id);
-        if (region_it == graph->regions.end()) {
-            wp::set_error_string("Warp APIC error: handle relocation refers to missing region %u", loc.region_id);
-            return false;
-        }
-        const APICMemory& region = region_it->second;
-        // Subtraction and division avoid overflow from offset + stride * count.
-        if (loc.offset > region.size || region.size - loc.offset < sizeof(uint64_t)
-            || (loc.stride == 0 && loc.count != 1)
-            || (loc.stride != 0 && loc.count - 1 > (region.size - loc.offset - sizeof(uint64_t)) / loc.stride)) {
-            wp::set_error_string("Warp APIC error: handle relocation is out of bounds for region %u", loc.region_id);
-            return false;
-        }
-        if (!region.has_initial_data)
-            continue;
+    auto apply_locations = [&](const std::vector<APICMemoryPtrLocation>& locations,
+                               const std::unordered_map<uint64_t, uint64_t>& remap_table, const char* kind_name,
+                               bool require_remapped) -> bool {
+        for (const auto& loc : locations) {
+            if (loc.count == 0)
+                continue;
+            auto region_it = graph->regions.find(loc.region_id);
+            if (region_it == graph->regions.end()) {
+                wp::set_error_string(
+                    "Warp APIC error: %s relocation refers to missing region %u", kind_name, loc.region_id
+                );
+                return false;
+            }
+            const APICMemory& region = region_it->second;
+            // Subtraction and division avoid overflow from offset + stride * count.
+            if (loc.offset > region.size || region.size - loc.offset < sizeof(uint64_t)
+                || (loc.stride == 0 && loc.count != 1)
+                || (loc.stride != 0 && loc.count - 1 > (region.size - loc.offset - sizeof(uint64_t)) / loc.stride)) {
+                wp::set_error_string(
+                    "Warp APIC error: %s relocation is out of bounds for region %u", kind_name, loc.region_id
+                );
+                return false;
+            }
+            if (!region.has_initial_data)
+                continue;
 
-        const uint8_t* source = memory_ptr + region.initial_data_offset;
-        for (uint64_t i = 0, offset = loc.offset; i < loc.count; i++, offset += loc.stride) {
-            uint64_t original;
-            memcpy(&original, source + offset, sizeof(original));
-            auto remap = graph->handle_ptr_remap.find(original);
-            if (remap != graph->handle_ptr_remap.end()) {
-                auto& patched = patched_regions[loc.region_id];
-                if (patched.empty())
-                    patched.assign(source, source + region.size);
-                memcpy(patched.data() + offset, &remap->second, sizeof(uint64_t));
+            const uint8_t* source = memory_ptr + region.initial_data_offset;
+            for (uint64_t i = 0, offset = loc.offset; i < loc.count; i++, offset += loc.stride) {
+                uint64_t original;
+                memcpy(&original, source + offset, sizeof(original));
+                if (original == 0)
+                    continue;
+                auto remap = remap_table.find(original);
+                if (remap != remap_table.end()) {
+                    auto& patched = patched_regions[loc.region_id];
+                    if (patched.empty())
+                        patched.assign(source, source + region.size);
+                    memcpy(patched.data() + offset, &remap->second, sizeof(uint64_t));
+                } else if (require_remapped) {
+                    wp::set_error_string(
+                        "Warp APIC error: unresolved %s handle 0x%llx in region %u", kind_name,
+                        static_cast<unsigned long long>(original), loc.region_id
+                    );
+                    return false;
+                }
             }
         }
-    }
+        return true;
+    };
+
+    if (!apply_locations(graph->ptr_locations, graph->handle_ptr_remap, "handle", false))
+        return false;
+    if (!apply_locations(graph->texture_ptr_locations, graph->texture_ptr_remap, "texture", true))
+        return false;
 
     for (const auto& entry : patched_regions) {
         void* dst = graph->regions.at(entry.first).ptr;
@@ -2232,7 +2590,8 @@ bool apic_validate_operation_stream(
     uint32_t operation_count,
     uint32_t depth,
     uint32_t format_version,
-    size_t child_graph_count
+    size_t child_graph_count,
+    std::unordered_set<uint64_t>* required_texture_handles
 )
 {
     // Cap conditional nesting before recursion can stack-overflow on a
@@ -2355,12 +2714,15 @@ bool apic_validate_operation_stream(
                     }
                     const APICLaunchPtrLocation* reloc = &relocs_table[reloc_cursor + r];
                     if (reloc->kind != APIC_RELOC_DATA_PTR && reloc->kind != APIC_RELOC_HANDLE
-                        && reloc->kind != APIC_RELOC_NULL) {
+                        && reloc->kind != APIC_RELOC_NULL && reloc->kind != APIC_RELOC_TEXTURE) {
                         fprintf(
                             stderr, "Warp APIC error: unknown reloc kind %u at operation %u (param %u reloc %u)\n",
                             reloc->kind, i, j, r
                         );
                         return false;
+                    }
+                    if (reloc->kind == APIC_RELOC_TEXTURE && reloc->region_offset != 0 && required_texture_handles) {
+                        required_texture_handles->insert(reloc->region_offset);
                     }
                     if (reloc->value_byte_offset + sizeof(uint64_t) > binding->value_size) {
                         fprintf(
@@ -2834,7 +3196,8 @@ bool apic_validate_operation_stream(
             // Recurse into the inner sub-streams.
             if (rec->branch_a_size > 0
                 && !apic_validate_operation_stream(
-                    branch_a, rec->branch_a_size, rec->branch_a_op_count, depth + 1, format_version, child_graph_count
+                    branch_a, rec->branch_a_size, rec->branch_a_op_count, depth + 1, format_version, child_graph_count,
+                    required_texture_handles
                 )) {
                 fprintf(stderr, "Warp APIC error: branch_a invalid at operation %u\n", i);
                 return false;
@@ -2845,7 +3208,8 @@ bool apic_validate_operation_stream(
             }
             if (rec->branch_b_size > 0
                 && !apic_validate_operation_stream(
-                    branch_b, rec->branch_b_size, rec->branch_b_op_count, depth + 1, format_version, child_graph_count
+                    branch_b, rec->branch_b_size, rec->branch_b_op_count, depth + 1, format_version, child_graph_count,
+                    required_texture_handles
                 )) {
                 fprintf(stderr, "Warp APIC error: branch_b invalid at operation %u\n", i);
                 return false;
@@ -3010,7 +3374,7 @@ static uint32_t apic_stream_first_nonserializable_op(const uint8_t* data, uint32
 // array_t — the kernel handles element-level access). `remap_handle(uint64)
 // -> uint64` translates HANDLE relocations through the load-time handle
 // remap table (identity for live recording, real lookup for loaded graphs).
-template <typename ResolvePtrFn, typename RemapHandleFn>
+template <typename ResolvePtrFn, typename RemapHandleFn, typename RemapTextureFn>
 static bool apic_pack_args_buf(
     uint8_t* args_buf,
     size_t args_buf_size,
@@ -3019,7 +3383,8 @@ static bool apic_pack_args_buf(
     const uint8_t* value_data,
     const APICLaunchPtrLocation* relocs,
     ResolvePtrFn resolve_ptr,
-    RemapHandleFn remap_handle
+    RemapHandleFn remap_handle,
+    RemapTextureFn remap_texture
 )
 {
     memset(args_buf, 0, args_buf_size);
@@ -3060,6 +3425,15 @@ static bool apic_pack_args_buf(
                 break;
             case APIC_RELOC_NULL:
                 patched = 0;
+                break;
+            case APIC_RELOC_TEXTURE:
+                if (!remap_texture(reloc->region_offset, patched)) {
+                    fprintf(
+                        stderr, "Warp APIC error: unresolved TEXTURE relocation (handle=0x%llx) at param %u reloc %u\n",
+                        static_cast<unsigned long long>(reloc->region_offset), j, r
+                    );
+                    return false;
+                }
                 break;
             }
             memcpy(args_buf + args_offset + reloc->value_byte_offset, &patched, sizeof(uint64_t));
@@ -3137,13 +3511,19 @@ apic_check_bsr_rows(const int32_t* offsets, const int32_t* row_counts, int32_t r
 // find_kernel:   (const std::string& key, uint8_t is_forward) -> void*
 // replay_child:  (uint32_t child_index) -> bool, replays an APIC_OP_CHILD_GRAPH
 //                target (live CPU captures only; validation rejects the op elsewhere)
-template <typename ResolvePtrFn, typename RemapHandleFn, typename FindKernelFn, typename ReplayChildFn>
+template <
+    typename ResolvePtrFn,
+    typename RemapHandleFn,
+    typename RemapTextureFn,
+    typename FindKernelFn,
+    typename ReplayChildFn>
 static bool apic_cpu_replay_stream(
     const uint8_t* stream_data,
     size_t stream_size,
     uint32_t operation_count,
     ResolvePtrFn resolve_ptr,
     RemapHandleFn remap_handle,
+    RemapTextureFn remap_texture,
     FindKernelFn find_kernel,
     ReplayChildFn replay_child
 )
@@ -3237,7 +3617,8 @@ static bool apic_cpu_replay_stream(
                 fwd_scratch.resize(fwd_need);
             uint8_t* fwd_buf = fwd_scratch.data();
             if (!apic_pack_args_buf(
-                    fwd_buf, fwd_total, fwd_bindings, rec->num_params, value_data, relocs, resolve_ptr, remap_handle
+                    fwd_buf, fwd_total, fwd_bindings, rec->num_params, value_data, relocs, resolve_ptr, remap_handle,
+                    remap_texture
                 )) {
                 fprintf(stderr, "Warp APIC error: forward arg packing failed at operation %u\n", i);
                 return false;
@@ -3257,7 +3638,7 @@ static bool apic_cpu_replay_stream(
                 if (adj_total > 0
                     && !apic_pack_args_buf(
                         adj_buf, adj_total, adj_bindings, adj_count, value_data, relocs + fwd_reloc_count, resolve_ptr,
-                        remap_handle
+                        remap_handle, remap_texture
                     )) {
                     fprintf(stderr, "Warp APIC error: adjoint arg packing failed at operation %u\n", i);
                     return false;
@@ -3964,14 +4345,14 @@ static bool apic_cpu_replay_stream(
 
             if (cond_value && rec->branch_a_size > 0) {
                 if (!apic_cpu_replay_stream(
-                        branch_a, rec->branch_a_size, rec->branch_a_op_count, resolve_ptr, remap_handle, find_kernel,
-                        replay_child
+                        branch_a, rec->branch_a_size, rec->branch_a_op_count, resolve_ptr, remap_handle, remap_texture,
+                        find_kernel, replay_child
                     ))
                     return false;
             } else if (!cond_value && rec->branch_b_size > 0) {
                 if (!apic_cpu_replay_stream(
-                        branch_b, rec->branch_b_size, rec->branch_b_op_count, resolve_ptr, remap_handle, find_kernel,
-                        replay_child
+                        branch_b, rec->branch_b_size, rec->branch_b_op_count, resolve_ptr, remap_handle, remap_texture,
+                        find_kernel, replay_child
                     ))
                     return false;
             }
@@ -3995,8 +4376,8 @@ static bool apic_cpu_replay_stream(
                 if (rec->branch_a_size == 0)
                     break;
                 if (!apic_cpu_replay_stream(
-                        body, rec->branch_a_size, rec->branch_a_op_count, resolve_ptr, remap_handle, find_kernel,
-                        replay_child
+                        body, rec->branch_a_size, rec->branch_a_op_count, resolve_ptr, remap_handle, remap_texture,
+                        find_kernel, replay_child
                     ))
                     return false;
                 if (++guard >= guard_limit) {
@@ -4032,9 +4413,10 @@ static bool apic_cpu_replay_stream(
 // operation_count, and cpu_kernels (map<string, APICCPUKernel>). The only
 // per-container difference is how region_id is resolved to a host pointer,
 // which the caller supplies as `resolve`, and how child graphs are replayed.
-template <typename Container, typename Resolver, typename HandleRemap, typename ChildReplay>
-static bool
-apic_cpu_replay_container(Container* c, Resolver resolve, HandleRemap remap_handle, ChildReplay replay_child)
+template <typename Container, typename Resolver, typename HandleRemap, typename TextureRemap, typename ChildReplay>
+static bool apic_cpu_replay_container(
+    Container* c, Resolver resolve, HandleRemap remap_handle, TextureRemap remap_texture, ChildReplay replay_child
+)
 {
     auto find_kernel = [c](const std::string& key, const std::string& module_hash, uint8_t is_forward) -> void* {
         // Prefer the exact (module_hash, key) match so same-key kernels from
@@ -4049,8 +4431,8 @@ apic_cpu_replay_container(Container* c, Resolver resolve, HandleRemap remap_hand
         return is_forward ? it->second.forward_fn : it->second.backward_fn;
     };
     return apic_cpu_replay_stream(
-        c->operation_stream.data(), c->operation_stream.size(), c->operation_count, resolve, remap_handle, find_kernel,
-        replay_child
+        c->operation_stream.data(), c->operation_stream.size(), c->operation_count, resolve, remap_handle,
+        remap_texture, find_kernel, replay_child
     );
 }
 
@@ -4088,6 +4470,10 @@ bool wp_apic_cpu_replay_state(APICState* state)
             return apic_resolve_state_region_ptr(state, region_id, offset, access_size);
         },
         [](uint64_t handle) -> uint64_t { return handle; },
+        [](uint64_t handle, uint64_t& out) -> bool {
+            out = handle;
+            return true;
+        },
         [state](uint32_t child_index) { return wp_apic_cpu_replay_state(state->child_states[child_index]); }
     );
 }
@@ -4109,6 +4495,21 @@ bool wp_apic_cpu_replay_graph(APICGraph* graph)
         [graph](uint64_t handle) -> uint64_t {
             auto it = graph->handle_ptr_remap.find(handle);
             return (it != graph->handle_ptr_remap.end()) ? it->second : handle;
+        },
+        [graph](uint64_t handle, uint64_t& out) -> bool {
+            if (handle == 0) {
+                out = 0;
+                return true;
+            }
+            auto it = graph->texture_ptr_remap.find(handle);
+            if (it == graph->texture_ptr_remap.end()) {
+                wp::set_error_string(
+                    "Warp APIC error: unresolved TEXTURE relocation (handle=0x%llx)", (unsigned long long)handle
+                );
+                return false;
+            }
+            out = it->second;
+            return true;
         },
         // Unreachable: loader validation rejects APIC_OP_CHILD_GRAPH.
         [](uint32_t) { return false; }
@@ -4242,6 +4643,7 @@ bool wp_apic_state_save(APICState* state, const char* path, int target_arch, voi
     apic_write_nc<uint32_t>(metadata_section, static_cast<uint32_t>(state->bindings.size()));
     apic_write_nc<uint32_t>(metadata_section, static_cast<uint32_t>(state->mesh_records.size()));
     apic_write_nc<uint32_t>(metadata_section, static_cast<uint32_t>(state->ptr_locations.size()));
+    apic_write_nc<uint32_t>(metadata_section, static_cast<uint32_t>(state->texture_ptr_locations.size()));
 
     for (const auto& kv : state->modules) {
         const APICModule& m = kv.second;
@@ -4281,6 +4683,12 @@ bool wp_apic_state_save(APICState* state, const char* path, int target_arch, voi
         apic_write_nc<uint64_t>(metadata_section, loc.stride);
         apic_write_nc<uint64_t>(metadata_section, loc.count);
     }
+    for (const auto& loc : state->texture_ptr_locations) {
+        apic_write_nc<uint32_t>(metadata_section, loc.region_id);
+        apic_write_nc<uint64_t>(metadata_section, loc.offset);
+        apic_write_nc<uint64_t>(metadata_section, loc.stride);
+        apic_write_nc<uint64_t>(metadata_section, loc.count);
+    }
 
     // Build memory section
     std::vector<uint8_t> memory_section;
@@ -4311,6 +4719,19 @@ bool wp_apic_state_save(APICState* state, const char* path, int target_arch, voi
     if (!state->operation_stream.empty())
         memcpy(ops_section.data() + 4, state->operation_stream.data(), state->operation_stream.size());
 
+    // Build optional textures section (only emitted when serialized textures exist).
+    std::vector<uint8_t> textures_section;
+    if (!state->texture_records.empty()) {
+        apic_write_nc<uint32_t>(textures_section, static_cast<uint32_t>(state->texture_records.size()));
+        for (const auto& snap : state->texture_records) {
+            size_t off = textures_section.size();
+            textures_section.resize(off + sizeof(APICTextureRecord) + snap.data.size());
+            memcpy(textures_section.data() + off, &snap.record, sizeof(APICTextureRecord));
+            if (!snap.data.empty())
+                memcpy(textures_section.data() + off + sizeof(APICTextureRecord), snap.data.data(), snap.data.size());
+        }
+    }
+
     // Report I/O failures before returning so earlier registration errors cannot leak through.
     const auto io_error = [&](const char* operation, int error) {
         wp::set_error_string(
@@ -4338,12 +4759,14 @@ bool wp_apic_state_save(APICState* state, const char* path, int target_arch, voi
 
     const uint32_t HEADER_SIZE = 64;
     const uint32_t SECTION_ENTRY_SIZE = 32;
-    uint32_t num_sections = 3;
+    const bool has_textures = !textures_section.empty();
+    uint32_t num_sections = has_textures ? 4 : 3;
     uint64_t section_table_offset = HEADER_SIZE;
     uint64_t data_offset = section_table_offset + num_sections * SECTION_ENTRY_SIZE;
     uint64_t metadata_offset = data_offset;
     uint64_t memory_offset = metadata_offset + metadata_section.size();
     uint64_t operations_offset = memory_offset + memory_section.size();
+    uint64_t textures_offset = operations_offset + ops_section.size();
 
     APICFileHeader header = {};
     header.magic[0] = 'W';
@@ -4360,7 +4783,7 @@ bool wp_apic_state_save(APICState* state, const char* path, int target_arch, voi
         return false;
     }
 
-    APICSectionEntry entries[3] = {};
+    APICSectionEntry entries[4] = {};
     entries[0].type = APIC_SECTION_METADATA;
     entries[0].offset = metadata_offset;
     entries[0].size = entries[0].uncompressed_size = metadata_section.size();
@@ -4370,8 +4793,13 @@ bool wp_apic_state_save(APICState* state, const char* path, int target_arch, voi
     entries[2].type = APIC_SECTION_OPERATIONS;
     entries[2].offset = operations_offset;
     entries[2].size = entries[2].uncompressed_size = ops_section.size();
+    if (has_textures) {
+        entries[3].type = APIC_SECTION_TEXTURES;
+        entries[3].offset = textures_offset;
+        entries[3].size = entries[3].uncompressed_size = textures_section.size();
+    }
 
-    if (!write_section(entries, sizeof(APICSectionEntry), 3, "write section table to")) {
+    if (!write_section(entries, sizeof(APICSectionEntry), num_sections, "write section table to")) {
         return false;
     }
     if (!metadata_section.empty()
@@ -4382,6 +4810,9 @@ bool wp_apic_state_save(APICState* state, const char* path, int target_arch, voi
         return false;
     }
     if (!ops_section.empty() && !write_section(ops_section.data(), 1, ops_section.size(), "write operations to")) {
+        return false;
+    }
+    if (has_textures && !write_section(textures_section.data(), 1, textures_section.size(), "write textures to")) {
         return false;
     }
 
@@ -4644,6 +5075,8 @@ static APICGraph* apic_load_graph_from_image(
     size_t memory_size = 0;
     const uint8_t* operations_ptr = nullptr;
     size_t operations_size = 0;
+    const uint8_t* textures_ptr = nullptr;
+    size_t textures_size = 0;
 
     for (uint32_t i = 0; i < header.num_sections; i++) {
         APICSectionEntry entry;
@@ -4675,6 +5108,13 @@ static APICGraph* apic_load_graph_from_image(
             }
             operations_ptr = section_ptr;
             operations_size = section_size;
+        } else if (entry.type == APIC_SECTION_TEXTURES) {
+            if (textures_ptr) {
+                wp::set_error_string("Warp APIC error: Invalid WRP data: duplicate textures section");
+                return nullptr;
+            }
+            textures_ptr = section_ptr;
+            textures_size = section_size;
         }
     }
 
@@ -4688,13 +5128,15 @@ static APICGraph* apic_load_graph_from_image(
     // recursive scans use exactly the validated bytes.
     uint32_t operation_count = 0;
     std::vector<uint8_t> operation_stream;
+    std::unordered_set<uint64_t> required_texture_handles;
     if (operations_ptr) {
         if (!apic_parse_operations(operations_ptr, operations_size, operation_count, operation_stream)) {
             wp::set_error_string("Warp APIC error: Failed to parse operations");
             return nullptr;
         }
         if (!apic_validate_operation_stream(
-                operation_stream.data(), operation_stream.size(), operation_count, 0, header.version
+                operation_stream.data(), operation_stream.size(), operation_count, 0, header.version, 0,
+                &required_texture_handles
             )) {
             wp::set_error_string("Warp APIC error: operation stream failed validation");
             return nullptr;
@@ -4740,6 +5182,11 @@ static APICGraph* apic_load_graph_from_image(
     }
 
     if (memory_ptr && !apic_parse_memory_regions(memory_ptr, memory_size, graph)) {
+        delete graph;
+        return nullptr;
+    }
+
+    if (textures_ptr && !apic_parse_textures(textures_ptr, textures_size, graph)) {
         delete graph;
         return nullptr;
     }
@@ -4793,6 +5240,20 @@ static APICGraph* apic_load_graph_from_image(
     if (!apic_create_meshes(graph)) {
         delete graph;
         return nullptr;
+    }
+    if (!apic_create_textures(graph, textures_ptr)) {
+        delete graph;
+        return nullptr;
+    }
+    for (uint64_t handle : required_texture_handles) {
+        if (graph->texture_ptr_remap.find(handle) == graph->texture_ptr_remap.end()) {
+            wp::set_error_string(
+                "Warp APIC error: unresolved TEXTURE relocation (handle=0x%llx)",
+                static_cast<unsigned long long>(handle)
+            );
+            delete graph;
+            return nullptr;
+        }
     }
     if (!apic_fixup_ptr_locations(graph, memory_ptr)) {
         delete graph;

@@ -146,6 +146,25 @@ WP_API bool wp_apic_is_mesh(uint64_t mesh_id);
 // caller can abort the save rather than record a mesh missing its data.
 WP_API bool wp_apic_register_mesh(APICState* state, uint64_t mesh_id);
 
+// Register a typed texture handle run within a memory region for load-time remapping.
+WP_API void wp_apic_register_texture_ptr_location(
+    APICState* state, uint32_t region_id, uint64_t offset, uint64_t stride, uint64_t count
+);
+
+// Test membership in the live texture registries without dereferencing an unknown handle.
+// Checks host textures when context is NULL, or CUDA textures on that context otherwise.
+WP_API bool wp_apic_is_texture(void* context, uint64_t tex_handle);
+
+// Clear previously snapshotted texture records before rebuilding them for capture_save().
+WP_API void wp_apic_clear_textures(APICState* state);
+
+// Register a texture for serialization. Looks up the texture in the live texture
+// registry (host when context is NULL, CUDA on that context otherwise), snapshots
+// its metadata and mip levels, and stores an APICTextureRecord for capture_save().
+// Returns false (with an error string set) if the handle is invalid, expired,
+// belongs to another device, or if the device-to-host texel copy fails.
+WP_API bool wp_apic_register_texture(APICState* state, uint64_t tex_handle, void* context);
+
 // =============================================================================
 // Conditional / Loop ops (APIC_OP_IF / APIC_OP_WHILE)
 // =============================================================================

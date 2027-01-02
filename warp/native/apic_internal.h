@@ -18,6 +18,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef __CUDACC__
@@ -415,6 +416,16 @@ struct APICState {
     // Mesh records (registered from Python during capture_save)
     std::vector<APICMeshRecord> mesh_records;
 
+    // Texture handle pointer locations inside memory regions
+    std::vector<APICMemoryPtrLocation> texture_ptr_locations;
+
+    // Texture snapshots (registered from Python during capture_save)
+    struct TextureSnapshot {
+        APICTextureRecord record = {};
+        std::vector<uint8_t> data;
+    };
+    std::vector<TextureSnapshot> texture_records;
+
     // CPU kernel function pointers (registered during capture for replay)
     std::unordered_map<std::string, APICCPUKernel> cpu_kernels;
 
@@ -767,6 +778,9 @@ APICAddress apic_resolve_host_ptr(APICState* state, uint64_t ptr, uint64_t acces
 // APICGraph — loaded .wrp graph state
 // ============================================================================
 
+// Maximum mipmap levels supported by APIC texture records (matches WP_TEXTURE_MAX_MIP_LEVELS).
+constexpr int APIC_TEXTURE_MAX_MIP_LEVELS = 16;
+
 struct APICGraph {
     void* cuda_context = nullptr;
     int target_arch = 0;
@@ -785,10 +799,29 @@ struct APICGraph {
     // Set by the shared graph loader after validation; required by replay.
     bool operations_validated = false;
 
+    struct LoadedTexture {
+        APICTextureRecord record = {};
+        size_t data_offset = 0;  // Byte offset within APIC_SECTION_TEXTURES
+        int32_t mip_widths[APIC_TEXTURE_MAX_MIP_LEVELS] = {};
+        int32_t mip_heights[APIC_TEXTURE_MAX_MIP_LEVELS] = {};
+        int32_t mip_depths[APIC_TEXTURE_MAX_MIP_LEVELS] = {};
+    };
+    struct CreatedCudaTexture {
+        uint64_t tex_handle = 0;
+        uint64_t array_handle = 0;
+        bool is_mipmapped = false;
+    };
+
     std::unordered_map<uint64_t, uint64_t> handle_ptr_remap;
     std::vector<APICMemoryPtrLocation> ptr_locations;
     std::vector<APICMeshRecord> mesh_records;
     std::vector<uint64_t> created_mesh_ids;
+
+    std::unordered_map<uint64_t, uint64_t> texture_ptr_remap;
+    std::vector<APICMemoryPtrLocation> texture_ptr_locations;
+    std::vector<LoadedTexture> texture_records;
+    std::vector<uint64_t> created_host_textures;
+    std::vector<CreatedCudaTexture> created_cuda_textures;
 
     std::unordered_map<std::string, APICCPUKernel> cpu_kernels;
 
@@ -826,7 +859,8 @@ bool apic_validate_operation_stream(
     uint32_t operation_count,
     uint32_t depth = 0,
     uint32_t format_version = APIC_FORMAT_VERSION,
-    size_t child_graph_count = 0
+    size_t child_graph_count = 0,
+    std::unordered_set<uint64_t>* required_texture_handles = nullptr
 );
 
 // ============================================================================
@@ -864,10 +898,34 @@ bool apic_init_cpu_graph_memory(APICGraph* graph, const uint8_t* memory_ptr, siz
 // CUDA-build version (in apic.cu) when the descriptor lookup fails.
 bool apic_register_cpu_mesh(APICState* state, uint64_t mesh_id);
 
-// Fix up handle pointers (mesh IDs etc.) in memory regions after meshes are
-// recreated during graph load. Read original IDs from the validated memory
-// section so overlapping locations cannot remap already-restored handles.
+// Fix up handle and texture pointers in memory regions after meshes and
+// textures are recreated during graph load. Read original IDs from the
+// validated memory section so overlapping locations cannot remap
+// already-restored handles.
 bool apic_fixup_ptr_locations(APICGraph* graph, const uint8_t* memory_ptr);
+
+// Validate an APICTextureRecord and compute per-level dimensions and total packed byte size.
+bool apic_compute_texture_data_size(
+    const APICTextureRecord& rec,
+    int32_t mip_widths[APIC_TEXTURE_MAX_MIP_LEVELS],
+    int32_t mip_heights[APIC_TEXTURE_MAX_MIP_LEVELS],
+    int32_t mip_depths[APIC_TEXTURE_MAX_MIP_LEVELS],
+    uint64_t& total_bytes_out
+);
+
+namespace wp {
+
+// Live texture registry helpers implemented in texture.cpp.
+bool texture_is_live_host(uint64_t tex_handle);
+bool texture_snapshot_host(uint64_t tex_handle, APICTextureRecord& rec_out, std::vector<uint8_t>& data_out);
+#if WP_ENABLE_CUDA
+bool texture_is_live_device(void* context, uint64_t tex_handle);
+bool texture_snapshot_device(
+    void* context, uint64_t tex_handle, APICTextureRecord& rec_out, std::vector<uint8_t>& data_out
+);
+#endif
+
+}  // namespace wp
 
 // ============================================================================
 // CUDA helpers (declared here so apic.cpp can call them without including
@@ -911,4 +969,7 @@ bool apic_load_graph_cuda_setup(
     const uint8_t* memory_ptr,
     size_t memory_size
 );
+
+// Recreate serialized CUDA textures from APIC_SECTION_TEXTURES and populate texture_ptr_remap.
+bool apic_create_cuda_textures(APICGraph* graph, const uint8_t* textures_ptr);
 #endif

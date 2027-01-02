@@ -15,6 +15,7 @@ from warp._src.apic.types import (
     APIC_RELOC_DATA_PTR,
     APIC_RELOC_HANDLE,
     APIC_RELOC_NULL,
+    APIC_RELOC_TEXTURE,
     APICLaunchInfo,
     APICLaunchParamRecord,
     APICLaunchPtrLocation,
@@ -63,6 +64,9 @@ class APICapture:
         # Partial overlaps are safe: loading reads IDs from the original snapshot.
         self._handle_locations: dict[int, set[tuple[int, int, int]]] = {}
 
+        # Typed texture handle runs within each region: (byte offset, stride, count).
+        self._texture_locations: dict[int, set[tuple[int, int, int]]] = {}
+
         # Region ids whose backing was allocated by this capture's CUDA allocation
         # nodes. Their memory is gone once the capture ends, so capture_save
         # serializes their size only -- the content is regenerated when the
@@ -79,6 +83,16 @@ class APICapture:
         self.collected_modules: dict[str, dict] = {}  # module_hash -> info
         self.collected_kernels: dict[tuple[str, str], dict] = {}  # (module_hash, kernel_key) -> info
         self.collected_mesh_ids: set[int] = set()  # mesh IDs seen during capture
+        self.collected_texture_ids: set[int] = set()  # texture handles seen during capture
+        # Retain each Texture passed as a kernel arg or struct field once per
+        # capture so its handle stays live through live replay and capture_save().
+        self._retained_textures: dict[int, object] = {}
+        # Track regions referenced as kernel inputs vs outputs so capture_save()
+        # can reject unresolved array texture inputs while tolerating
+        # uninitialized output storage.
+        self._input_regions: set[int] = set()
+        self._output_regions: set[int] = set()
+        self._uninitialized_regions: set[int] = set()
         # Memos of work that depends only on a kernel or on a parameter type, so
         # that only a kernel's first launch in the capture does it.
         # Hooks of the kernels launched so far -> their (kernel_key, module_hash)
@@ -147,24 +161,36 @@ class APICapture:
             return "external", base_ptr
         return "warp", id(base)
 
-    def _find_handle_offsets(self, dtype, base_offset: int = 0) -> list[int]:
-        """Recursively find byte offsets of ``wp.handle`` fields in a type.
-
-        Returns a list of byte offsets where handle pointers are located,
-        which APIC uses to remap object handles (Mesh, Volume, BVH) after
-        loading a serialized graph.
-        """
+    def _find_field_offsets(self, dtype, leaf_offset_fn, base_offset: int = 0) -> list[int]:
+        """Recursively collect byte offsets of relocatable handle fields in a type."""
         import warp._src.codegen  # noqa: PLC0415
 
-        # Relocation is opt-in: uint64 payloads may be ordinary integers.
         offsets = []
-        if dtype is warp._src.types.handle:
-            offsets.append(base_offset)
+        leaf_offset = leaf_offset_fn(dtype)
+        if leaf_offset is not None:
+            offsets.append(base_offset + leaf_offset)
         elif isinstance(dtype, warp._src.codegen.Struct):
             for field_name, var in dtype.vars.items():
                 field_offset = getattr(dtype.ctype, field_name).offset
-                offsets.extend(self._find_handle_offsets(var.type, base_offset + field_offset))
+                offsets.extend(self._find_field_offsets(var.type, leaf_offset_fn, base_offset + field_offset))
         return offsets
+
+    def _find_handle_offsets(self, dtype, base_offset: int = 0) -> list[int]:
+        """Recursively find byte offsets of ``wp.handle`` fields in a type."""
+        # Relocation is opt-in: uint64 payloads may be ordinary integers.
+        return self._find_field_offsets(
+            dtype, lambda t: 0 if t is warp._src.types.handle else None, base_offset=base_offset
+        )
+
+    def _find_texture_offsets(self, dtype, base_offset: int = 0) -> list[int]:
+        """Recursively find byte offsets of texture handle fields in a type."""
+        import warp._src.codegen  # noqa: PLC0415
+
+        return self._find_field_offsets(
+            dtype,
+            lambda t: t._wp_ctype_.tex.offset if warp._src.codegen._is_texture_type(t) else None,
+            base_offset=base_offset,
+        )
 
     def track_array(self, arr: warp.array | None) -> tuple[int, int]:
         """Register an array's base allocation as a memory region.
@@ -195,6 +221,7 @@ class APICapture:
                     f"({registered_capacity} and {base_capacity})"
                 )
             self._track_handle_locations(arr, region_id, byte_offset, base_capacity)
+            self._track_texture_locations(arr, region_id, byte_offset, base_capacity)
             return region_id, byte_offset
 
         # Register new region in C++
@@ -223,20 +250,29 @@ class APICapture:
         origin = getattr(base, "_apic_capture_origin", None)
         if origin is not None and origin == self.apic_state:
             self._transient_regions.add(region_id)
+        if getattr(base, "_apic_cpu_capture_alloc", None) == self.apic_state:
+            self._uninitialized_regions.add(region_id)
 
         self._track_handle_locations(arr, region_id, byte_offset, base_capacity)
+        self._track_texture_locations(arr, region_id, byte_offset, base_capacity)
 
         return region_id, byte_offset
 
-    def _track_handle_locations(self, arr, region_id: int, byte_offset: int, capacity: int) -> None:
-        """Register only handle fields addressed by this typed array view."""
+    def _track_pointer_locations(
+        self,
+        arr,
+        region_id: int,
+        byte_offset: int,
+        capacity: int,
+        fields: list[int],
+        location_map: dict[int, set[tuple[int, int, int]]],
+        register_fn,
+        kind_name: str,
+    ) -> None:
+        """Register relocatable 64-bit handle runs addressed by a typed array view."""
         # Live CPU graphs replay the original handles. Relocation metadata and
         # its backing-allocation bounds checks are only needed for serialization.
-        if not self.apic_savable:
-            return
-
-        fields = self._find_handle_offsets(arr.dtype)
-        if not fields or not arr.size:
+        if not self.apic_savable or not fields or not arr.size:
             return
 
         if arr.is_contiguous:
@@ -251,23 +287,61 @@ class APICapture:
             count = 1
 
         handle_size = ctypes.sizeof(ctypes.c_uint64)
-        locations = self._handle_locations.setdefault(region_id, set())
+        locations = location_map.setdefault(region_id, set())
         for row in rows:
             row_offset = byte_offset + sum(i * s for i, s in zip(row, arr.strides, strict=False))
             for field in fields:
                 offset = row_offset + field
                 last = offset + (count - 1) * stride
                 if min(offset, last) < 0 or max(offset, last) + handle_size > capacity:
-                    raise RuntimeError("APIC handle view extends outside its backing allocation")
+                    raise RuntimeError(f"APIC {kind_name} view extends outside its backing allocation")
                 run = (min(offset, last), abs(stride) or 1, count)
                 if run not in locations:
                     locations.add(run)
-                    self.runtime.core.wp_apic_register_ptr_location(self.apic_state, region_id, *run)
+                    register_fn(self.apic_state, region_id, *run)
+
+    def _track_handle_locations(self, arr, region_id: int, byte_offset: int, capacity: int) -> None:
+        """Register only handle fields addressed by this typed array view."""
+        self._track_pointer_locations(
+            arr,
+            region_id,
+            byte_offset,
+            capacity,
+            self._find_handle_offsets(arr.dtype),
+            self._handle_locations,
+            self.runtime.core.wp_apic_register_ptr_location,
+            "handle",
+        )
+
+    def _track_texture_locations(self, arr, region_id: int, byte_offset: int, capacity: int) -> None:
+        """Register texture handle fields addressed by this typed array view."""
+        self._track_pointer_locations(
+            arr,
+            region_id,
+            byte_offset,
+            capacity,
+            self._find_texture_offsets(arr.dtype),
+            self._texture_locations,
+            self.runtime.core.wp_apic_register_texture_ptr_location,
+            "texture",
+        )
 
     def get_region_id(self, arr) -> int:
         """Get the region_id for an array (must have been tracked already)."""
         region_id, _ = self.track_array(arr)
         return region_id
+
+    @staticmethod
+    def _scan_region_u64_slots(locations, data_ptr: int, capacity: int) -> set[int]:
+        """Collect all nonzero 64-bit values stored at tracked locations in a snapshot."""
+        if not locations:
+            return set()
+        data = (ctypes.c_uint8 * capacity).from_address(data_ptr)
+        candidates = set()
+        for offset, stride, count in locations:
+            handles = np.ndarray((count,), dtype=np.uint64, buffer=data, offset=offset, strides=(stride,))
+            candidates.update(np.unique(handles[handles != 0]).tolist())
+        return candidates
 
     def collect_region_mesh_ids(self, region_id: int, data_ptr: int, capacity: int) -> set[int]:
         """Find live meshes in the typed handle slots of a region snapshot.
@@ -280,17 +354,36 @@ class APICapture:
             data_ptr: Host address of the region's snapshot.
             capacity: Size of the snapshot in bytes.
         """
-        locations = self._handle_locations.get(region_id)
-        if not locations:
-            return set()
-
-        data = (ctypes.c_uint8 * capacity).from_address(data_ptr)
-        candidates = set()
-        for offset, stride, count in locations:
-            handles = np.ndarray((count,), dtype=np.uint64, buffer=data, offset=offset, strides=(stride,))
-            candidates.update(np.unique(handles[handles != 0]).tolist())
+        candidates = self._scan_region_u64_slots(self._handle_locations.get(region_id), data_ptr, capacity)
         # Other resource kinds need their own serializers; only meshes are supported here.
         return {mesh_id for mesh_id in candidates if self.runtime.core.wp_apic_is_mesh(mesh_id)}
+
+    def collect_region_texture_ids(self, region_id: int, data_ptr: int, capacity: int) -> tuple[set[int], set[int]]:
+        """Partition nonzero texture handles in a region snapshot into ``(live, unresolved)``."""
+        candidates = self._scan_region_u64_slots(self._texture_locations.get(region_id), data_ptr, capacity)
+        if not candidates:
+            return set(), set()
+
+        context = self.device.context if self.device is not None and self.device.is_cuda else None
+        live = set()
+        unresolved = set()
+        for tex_id in candidates:
+            if self.runtime.core.wp_apic_is_texture(context, ctypes.c_uint64(tex_id)):
+                live.add(tex_id)
+            else:
+                unresolved.add(tex_id)
+        return live, unresolved
+
+    def zero_region_texture_handles(self, region_id: int, data_ptr: int, capacity: int, handles: set[int]) -> None:
+        """Zero specific unresolved texture handle slots in a writable host snapshot."""
+        locations = self._texture_locations.get(region_id)
+        if not locations or not handles:
+            return
+        data = (ctypes.c_uint8 * capacity).from_address(data_ptr)
+        for offset, stride, count in locations:
+            slots = np.ndarray((count,), dtype=np.uint64, buffer=data, offset=offset, strides=(stride,))
+            for bad_handle in handles:
+                slots[slots == bad_handle] = 0
 
     # ---- APICLaunchInfo construction ----
 
@@ -384,6 +477,34 @@ class APICapture:
                 # Add kind-aware serialization so non-mesh handles round-trip too.
                 self.collected_mesh_ids.add(handle_value)
 
+        elif warp._src.codegen._is_texture_type(arg_type):
+            from warp._src.texture import Texture, texture1d_t, texture2d_t, texture3d_t  # noqa: PLC0415
+
+            if isinstance(original_value, Texture):
+                if self.device is not None and original_value.device != self.device:
+                    raise RuntimeError(
+                        f"APIC capture on device '{self.device}' cannot record texture on device "
+                        f"'{original_value.device}'"
+                    )
+                tex_handle = int(original_value.id)
+                self._retained_textures[id(original_value)] = original_value
+            elif original_value is None:
+                tex_handle = 0
+            elif isinstance(original_value, (texture1d_t, texture2d_t, texture3d_t)):
+                tex_handle = int(original_value.tex)
+            else:
+                tex_handle = int(packed_value.tex) if packed_value is not None else 0
+
+            if packed_value is not None and int(packed_value.tex) != tex_handle:
+                raise RuntimeError("APIC capture requires texture descriptors to match their Warp Texture handle")
+
+            tex_offset = base_offset + arg_type._wp_ctype_.tex.offset
+            if tex_handle:
+                out.append((tex_offset, -1, tex_handle, APIC_RELOC_TEXTURE))
+                self.collected_texture_ids.add(tex_handle)
+            else:
+                out.append((tex_offset, -1, 0, APIC_RELOC_NULL))
+
         elif isinstance(arg_type, warp._src.codegen.Struct):
             # Recurse into each declared field at its ctypes offset. The
             # codegen contract is that nested array_t / indexedarray_t /
@@ -438,7 +559,15 @@ class APICapture:
         return arg_type
 
     def _pack_param_record(
-        self, rec, arg, original_value, packed_value, value_data_buf, relocs_buf, adjoint: bool = False
+        self,
+        rec,
+        arg,
+        original_value,
+        packed_value,
+        value_data_buf,
+        relocs_buf,
+        adjoint: bool = False,
+        is_output: bool = False,
     ) -> None:
         """Populate a single APICLaunchParamRecord and append its relocations.
 
@@ -477,6 +606,10 @@ class APICapture:
         start = len(relocs_buf)
         self._walk_value_pointers(walk_type, original_value, packed_value, 0, relocs_buf)
         rec.num_relocs = len(relocs_buf) - start
+        target_regions = self._output_regions if (is_output and not adjoint) else self._input_regions
+        for _, region_id, _, kind in relocs_buf[start:]:
+            if kind == APIC_RELOC_DATA_PTR and region_id >= 0:
+                target_regions.add(region_id)
 
     def build_launch_info(
         self,
@@ -487,6 +620,7 @@ class APICapture:
         fwd_args: list,
         adjoint: bool,
         adj_args: list | None = None,
+        num_inputs: int | None = None,
     ) -> APICLaunchInfo:
         """Build an APICLaunchInfo ctypes struct for a kernel launch.
 
@@ -558,7 +692,10 @@ class APICapture:
             rec.param_index = i + 1  # 1-based (0 is launch_bounds)
             original_value = fwd_args[i]  # Original warp.array or scalar
             packed_value = params[1 + i]  # Packed ctypes value
-            self._pack_param_record(rec, arg, original_value, packed_value, value_data_buf, relocs_buf)
+            is_output = num_inputs is not None and i >= num_inputs
+            self._pack_param_record(
+                rec, arg, original_value, packed_value, value_data_buf, relocs_buf, is_output=is_output
+            )
 
         # For backward kernels, also pack the adjoint param records. The
         # validate-at-entry block above guarantees adj_args has exactly

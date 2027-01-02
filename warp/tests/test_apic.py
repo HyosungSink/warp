@@ -827,8 +827,8 @@ class TestApic(unittest.TestCase):
             skip_string("Invalid APIC metadata header", "producer version")
             counts = _APIC_METADATA_HEADER_TAIL.unpack_from(wrp_data, offset)[1:]
             offset += _APIC_METADATA_HEADER_TAIL.size
-            module_count, kernel_count, binding_count, mesh_count, location_count = counts
-            self.assertEqual((mesh_count, location_count), (0, 0))
+            module_count, kernel_count, binding_count, mesh_count, location_count, texture_location_count = counts
+            self.assertEqual((mesh_count, location_count, texture_location_count), (0, 0, 0))
 
             # Record kind, count, and fields in the order the metadata writer in
             # warp/native/apic.cpp emits them: a name per string, and a struct per
@@ -1441,6 +1441,7 @@ def _mock_apic_cuda_export_graph(modules):
             collected_modules=modules,
             collected_kernels={},
             collected_mesh_ids=set(),
+            collected_texture_ids=set(),
             _regions={},
         ),
     )
@@ -1450,7 +1451,7 @@ def _mock_apic_cuda_export_graph(modules):
 _APIC_SECTION_METADATA = 1
 _APIC_SECTION_MEMORY = 2
 _APIC_SECTION_OPERATIONS = 3
-_APIC_FORMAT_VERSION = 21
+_APIC_FORMAT_VERSION = 22
 
 # These layouts mirror the packed structs in warp/native/apic_types.h. "<"
 # selects little-endian standard sizes without implicit alignment; "4s", "i",
@@ -1488,8 +1489,9 @@ _APIC_LAUNCH_NDIM_OFFSET = _APIC_LAUNCH_SHAPE_OFFSET + 4 * _APIC_UINT32.size
 _APIC_INT32 = struct.Struct("<i")  # One serialized int32_t.
 
 # Metadata header fields after the format version and producer string: target
-# arch, then the module, kernel, binding, mesh, and pointer-location record counts.
-_APIC_METADATA_HEADER_TAIL = struct.Struct("<6I")
+# arch, then the module, kernel, binding, mesh, pointer-location, and
+# texture-pointer-location record counts.
+_APIC_METADATA_HEADER_TAIL = struct.Struct("<7I")
 
 # Fixed-size fields that end a metadata module record: binary kind, fallback
 # reason, and the 16-byte APICCudaCompileRecipe.
@@ -1981,8 +1983,8 @@ def test_capture_load_rejects_out_of_bounds_sections(test, device):
     def truncate_metadata(path, *, binding):
         metadata = _read_apic_section(path, _APIC_SECTION_METADATA)
         producer_size = _APIC_UINT32.unpack_from(metadata, _APIC_UINT32.size)[0]
-        # Version, producer string length, architecture, and five record counts.
-        header_size = 8 * _APIC_UINT32.size + producer_size
+        # Version, producer string length, architecture, and six record counts.
+        header_size = 9 * _APIC_UINT32.size + producer_size
         size = header_size + 2 if binding else header_size - 1
         _replace_apic_section(path, _APIC_SECTION_METADATA, metadata[:size])
 
@@ -2048,8 +2050,10 @@ def test_capture_load_rejects_out_of_bounds_sections(test, device):
         with open(path, "rb") as wrp_file:
             wrp_data = wrp_file.read()
         counts = _APIC_METADATA_HEADER_TAIL.unpack_from(wrp_data, metadata_header_tail_offset(wrp_data))[1:]
-        test.assertEqual(counts, (0, 0, 1, 0, 0))
-        for record_index, kind in enumerate(("module", "kernel", "binding", "mesh", "pointer-location")):
+        test.assertEqual(counts, (0, 0, 1, 0, 0, 0))
+        for record_index, kind in enumerate(
+            ("module", "kernel", "binding", "mesh", "pointer-location", "texture-pointer-location")
+        ):
             cases[f"{kind} count"] = (
                 partial(patch_record_count, record_index=record_index, count=counts[record_index] + 1),
                 rf"Invalid APIC {kind} record {counts[record_index]}\b",

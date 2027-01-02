@@ -7941,6 +7941,20 @@ class Runtime:
             self.core.wp_apic_register_mesh.restype = ctypes.c_bool
             self.core.wp_apic_is_mesh.argtypes = [ctypes.c_uint64]
             self.core.wp_apic_is_mesh.restype = ctypes.c_bool
+            self.core.wp_apic_register_texture_ptr_location.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+            ]
+            self.core.wp_apic_register_texture_ptr_location.restype = None
+            self.core.wp_apic_clear_textures.argtypes = [ctypes.c_void_p]
+            self.core.wp_apic_clear_textures.restype = None
+            self.core.wp_apic_register_texture.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p]
+            self.core.wp_apic_register_texture.restype = ctypes.c_bool
+            self.core.wp_apic_is_texture.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+            self.core.wp_apic_is_texture.restype = ctypes.c_bool
             self.core.wp_apic_state_save.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
             self.core.wp_apic_state_save.restype = ctypes.c_bool
 
@@ -12318,6 +12332,7 @@ class Launch:
         adjoint: bool = False,
         fwd_args: list[Any] | None = None,
         adj_args: list[Any] | None = None,
+        num_inputs: int | None = None,
     ):
         block_dim = _resolve_launch_block_dim(device, block_dim)
 
@@ -12408,6 +12423,7 @@ class Launch:
         # launch falls back to direct execution and is not APIC-recordable.
         self.fwd_args = fwd_args
         self.adj_args = adj_args
+        self.num_inputs = num_inputs
 
     def set_dim(self, dim: int | list[int] | tuple[int, ...]):
         """Set the launch dimensions.
@@ -12593,6 +12609,7 @@ class Launch:
             self.fwd_args,
             self.adjoint,
             adj_args=self.adj_args if self.adjoint else None,
+            num_inputs=self.num_inputs,
         )
         _launch_cpu_kernel_apic(self.kernel, self.hooks, self.params, self.adjoint, self.bounds, apic_info)
 
@@ -12650,6 +12667,7 @@ class Launch:
                     self.fwd_args,
                     self.adjoint,
                     adj_args=self.adj_args if self.adjoint else None,
+                    num_inputs=self.num_inputs,
                 )
                 apic_info_ptr = ctypes.byref(apic_info)
 
@@ -13106,6 +13124,7 @@ def launch(
                     adjoint=adjoint,
                     fwd_args=fwd_args,
                     adj_args=adj_args,
+                    num_inputs=len(inputs),
                 )
                 return launch
 
@@ -13129,6 +13148,7 @@ def launch(
                     fwd_args,
                     adjoint,
                     adj_args=adj_args if adjoint else None,
+                    num_inputs=len(inputs),
                 )
                 _launch_cpu_kernel_apic(kernel, hooks, params, adjoint, bounds, apic_info)
             elif block_dim > 1:
@@ -13177,6 +13197,7 @@ def launch(
                         adjoint=adjoint,
                         fwd_args=fwd_args,
                         adj_args=adj_args,
+                        num_inputs=len(inputs),
                     )
                     return launch
                 else:
@@ -13196,6 +13217,7 @@ def launch(
                             fwd_args,
                             True,
                             adj_args=adj_args,
+                            num_inputs=len(inputs),
                         )
                         apic_info_ptr = ctypes.byref(apic_info)
                     if runtime.core.wp_cuda_launch_kernel(
@@ -13230,6 +13252,7 @@ def launch(
                         max_blocks=max_blocks,
                         block_dim=block_dim,
                         fwd_args=fwd_args,
+                        num_inputs=len(inputs),
                     )
                     return launch
                 else:
@@ -13244,6 +13267,7 @@ def launch(
                             params,
                             fwd_args,
                             False,
+                            num_inputs=len(inputs),
                         )
                         apic_info_ptr = ctypes.byref(apic_info)
                     if runtime.core.wp_cuda_launch_kernel(
@@ -15872,9 +15896,13 @@ def capture_save(
         )
 
     # Register named bindings
+    input_regions = set(getattr(apic_capture, "_input_regions", ()))
+    output_regions = set(getattr(apic_capture, "_output_regions", ()))
+    uninitialized_regions = set(getattr(apic_capture, "_uninitialized_regions", ()))
     if inputs:
         for name, arr in inputs.items():
             region_id = apic_capture.get_region_id(arr)
+            input_regions.add(region_id)
             runtime.core.wp_apic_register_binding(state, name.encode("utf-8"), region_id)
     if outputs:
         for name, arr in outputs.items():
@@ -15882,8 +15910,8 @@ def capture_save(
             runtime.core.wp_apic_register_binding(state, name.encode("utf-8"), region_id)
 
     # Snapshot memory: copy device data to host and register with C++. Meshes
-    # referenced only through handles stored in a snapshot are collected here so
-    # they are serialized alongside the meshes passed as kernel arguments.
+    # and textures referenced only through handles stored in a snapshot are
+    # collected here so they are serialized alongside direct kernel arguments.
     # Independent wrappers can share a native region ID with different capacities.
     # Keep the largest extent so handle scans cover all views and a smaller alias
     # cannot overwrite the region's saved data.
@@ -15893,6 +15921,8 @@ def capture_save(
             snapshot_regions[region_id] = (base_ptr, capacity)
 
     mesh_ids = set(apic_capture.collected_mesh_ids)
+    texture_ids = set(apic_capture.collected_texture_ids)
+    unresolved_texture_error = None
     for region_id, (base_ptr, capacity) in snapshot_regions.items():
         if graph.device.is_cuda:
             if region_id in apic_capture._transient_regions:
@@ -15923,24 +15953,46 @@ def capture_save(
                     f"(device-to-host copy failed for a non-transient region); the saved "
                     f"graph would be missing this region's initial data."
                 )
-            runtime.core.wp_apic_register_memory_region(
-                state,
-                region_id,
-                capacity,
-                1,
-                ctypes.addressof(host_buf),
-            )
-            mesh_ids.update(apic_capture.collect_region_mesh_ids(region_id, ctypes.addressof(host_buf), capacity))
+            snapshot_ptr = ctypes.addressof(host_buf)
+            mesh_ids.update(apic_capture.collect_region_mesh_ids(region_id, snapshot_ptr, capacity))
+            live_tex, unresolved_tex = apic_capture.collect_region_texture_ids(region_id, snapshot_ptr, capacity)
+            texture_ids.update(live_tex)
+            if unresolved_tex:
+                if region_id in output_regions and region_id not in input_regions:
+                    # Output-only regions may hold uninitialized bytes before first launch;
+                    # zero unresolved handle slots in the saved snapshot so stale handles
+                    # never survive load.
+                    apic_capture.zero_region_texture_handles(region_id, snapshot_ptr, capacity, unresolved_tex)
+                elif unresolved_texture_error is None:
+                    bad_id = min(unresolved_tex)
+                    unresolved_texture_error = (
+                        f"APIC: unresolved texture handle 0x{bad_id:x} in region {region_id} during capture_save(); "
+                        "the texture is invalid, expired, or belongs to another device."
+                    )
+            runtime.core.wp_apic_register_memory_region(state, region_id, capacity, 1, snapshot_ptr)
         else:
-            # CPU memory: pass pointer directly
-            runtime.core.wp_apic_register_memory_region(
-                state,
-                region_id,
-                capacity,
-                1,
-                ctypes.c_void_p(base_ptr),
-            )
+            # CPU memory: copy into a staging buffer only when sanitizing output-only
+            # unresolved texture slots, so caller-owned memory is never mutated.
+            snapshot_ptr = base_ptr
+            sanitized_buf = None
             mesh_ids.update(apic_capture.collect_region_mesh_ids(region_id, base_ptr, capacity))
+            live_tex, unresolved_tex = apic_capture.collect_region_texture_ids(region_id, base_ptr, capacity)
+            texture_ids.update(live_tex)
+            if unresolved_tex:
+                if region_id in uninitialized_regions or (
+                    region_id in output_regions and region_id not in input_regions
+                ):
+                    sanitized_buf = (ctypes.c_uint8 * capacity)()
+                    ctypes.memmove(sanitized_buf, base_ptr, capacity)
+                    snapshot_ptr = ctypes.addressof(sanitized_buf)
+                    apic_capture.zero_region_texture_handles(region_id, snapshot_ptr, capacity, unresolved_tex)
+                elif unresolved_texture_error is None:
+                    bad_id = min(unresolved_tex)
+                    unresolved_texture_error = (
+                        f"APIC: unresolved texture handle 0x{bad_id:x} in region {region_id} during capture_save(); "
+                        "the texture is invalid, expired, or belongs to another device."
+                    )
+            runtime.core.wp_apic_register_memory_region(state, region_id, capacity, 1, ctypes.c_void_p(snapshot_ptr))
 
     # Stage both artifact components on the destination filesystem. Export or
     # serialization failures must leave any previously saved graph intact.
@@ -16020,7 +16072,21 @@ def capture_save(
 
         target_arch = graph.device.get_cuda_compile_arch() if graph.device.is_cuda else 0
         context = graph.device.context if graph.device.is_cuda else None
-        result = runtime.core.wp_apic_state_save(state, staged_wrp_path.encode("utf-8"), target_arch, context)
+        if unresolved_texture_error is not None and registration_error is None:
+            registration_error = unresolved_texture_error
+        runtime.core.wp_apic_clear_textures(state)
+        try:
+            for tex_id in texture_ids:
+                if not runtime.core.wp_apic_register_texture(state, ctypes.c_uint64(tex_id), context):
+                    if registration_error is None:
+                        native_error = runtime.get_error_string()
+                        registration_error = (
+                            f"APIC: failed to register texture handle 0x{tex_id:x} for capture_save(). {native_error}"
+                        )
+
+            result = runtime.core.wp_apic_state_save(state, staged_wrp_path.encode("utf-8"), target_arch, context)
+        finally:
+            runtime.core.wp_apic_clear_textures(state)
         if not result:
             raise RuntimeError(f"Failed to save APIC graph to {wrp_path}. {runtime.get_error_string()}")
         if registration_error is not None:
